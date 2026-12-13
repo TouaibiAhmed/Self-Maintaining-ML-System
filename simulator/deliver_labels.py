@@ -31,6 +31,7 @@ from simulator.pending_labels import (  # noqa: E402
 )
 
 LABEL_SOURCE = "simulator"
+LABEL_INSERT_BATCH_SIZE = 1000
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,8 @@ def deliver_labels(
         matched = list(connection.execute(query).scalars())
 
     delivered = 0
-    if matched:
+    for offset in range(0, len(matched), LABEL_INSERT_BATCH_SIZE):
+        batch = matched[offset : offset + LABEL_INSERT_BATCH_SIZE]
         statement = (
             insert(OutcomeLabel)
             .values(
@@ -96,13 +98,13 @@ def deliver_labels(
                         "label_time": now,
                         "label_source": LABEL_SOURCE,
                     }
-                    for prediction_id in matched
+                    for prediction_id in batch
                 ]
             )
             .on_conflict_do_nothing(index_elements=[OutcomeLabel.prediction_id])
             .returning(OutcomeLabel.prediction_id)
         )
-        delivered = len(connection.execute(statement).all())
+        delivered += len(connection.execute(statement).all())
 
     return DeliveryResult(
         delivered=delivered,

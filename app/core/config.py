@@ -31,13 +31,13 @@ class Settings(BaseSettings):
         description="Minimum labeled rows before performance metrics are reported",
     )
     monitor_window_size: PositiveInt = Field(
-        default=500, description="Rows in the current monitoring window"
+        default=1000, description="Rows in the current monitoring window"
     )
     monitor_min_rows: PositiveInt = Field(
-        default=300, description="Below this many rows a monitoring run is insufficient_data"
+        default=800, description="Below this many rows a monitoring run is insufficient_data"
     )
     drift_share_threshold: float = Field(
-        default=0.30,
+        default=0.05,
         gt=0,
         le=1,
         description="Share of drifting features at or above which drift is detected",

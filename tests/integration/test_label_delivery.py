@@ -109,6 +109,48 @@ def test_running_delivery_twice_creates_no_duplicates(connection, tmp_path: Path
     assert {label_time for _, label_time in sources} == {now}
 
 
+def test_large_delivery_batches_inserts_below_postgres_parameter_limit(
+    connection, tmp_path: Path
+) -> None:
+    count = 16_384
+    prediction_ids = [uuid4() for _ in range(count)]
+    event_time = BASE_TIME
+    event_rows = [
+        {
+            "prediction_id": prediction_id,
+            "event_time": event_time,
+            "feature_payload": FEATURES,
+            "predicted_class": 1,
+            "predicted_probability": 0.8,
+            "model_version": "test-version",
+            "request_id": f"req-{prediction_id}",
+            "latency_ms": 1.5,
+        }
+        for prediction_id in prediction_ids
+    ]
+    for offset in range(0, count, 1000):
+        connection.execute(
+            PredictionEvent.__table__.insert(),
+            event_rows[offset : offset + 1000],
+        )
+
+    pending = tmp_path / "large_pending_labels.csv"
+    pending.write_text(
+        "prediction_id,true_label\n"
+        + "".join(f"{prediction_id},1\n" for prediction_id in prediction_ids),
+        encoding="utf-8",
+    )
+
+    result = deliver_labels(
+        connection,
+        pending,
+        now=BASE_TIME + timedelta(minutes=1),
+    )
+
+    assert result.delivered == count
+    assert _label_count(connection, prediction_ids) == count
+
+
 def test_existing_label_is_never_overwritten(connection, tmp_path: Path) -> None:
     pending = tmp_path / "pending_labels.csv"
     prediction_id = _add_event(connection, 0)
