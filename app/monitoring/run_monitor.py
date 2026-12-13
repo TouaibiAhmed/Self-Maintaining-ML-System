@@ -38,6 +38,7 @@ from app.monitoring.drift_report import (
     run_drift_report,
     save_html_report,
 )
+from app.monitoring.metrics import start_monitor_metrics_server, update_monitor_metrics
 from app.monitoring.performance import compute_window_performance
 
 logger = logging.getLogger(__name__)
@@ -198,19 +199,21 @@ def run_once(engine: Engine, config: MonitorConfig, predict_proba: PredictProba)
     started_at = _now()
     try:
         with engine.begin() as connection:
-            return run_monitoring(connection, config, predict_proba, run_id=run_id)
+            result = run_monitoring(connection, config, predict_proba, run_id=run_id)
     except Exception as exc:  # noqa: BLE001 - every failure must be recorded, not raised
         error = f"{type(exc).__name__}: {exc}"
         logger.exception("monitoring_run_failed", extra={"event": "monitoring_run_failed"})
         try:
             with engine.begin() as connection:
-                return record_failed_run(connection, run_id, started_at, error)
+                result = record_failed_run(connection, run_id, started_at, error)
         except Exception:  # noqa: BLE001 - e.g. the database itself is down
             logger.exception(
                 "monitoring_failure_not_recorded",
                 extra={"event": "monitoring_failure_not_recorded"},
             )
-            return MonitorResult(run_id=run_id, status="failed", error=error)
+            result = MonitorResult(run_id=run_id, status="failed", error=error)
+    update_monitor_metrics(result)
+    return result
 
 
 def run_loop(
@@ -295,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = create_db_engine(settings)
     try:
+        start_monitor_metrics_server()
         if args.once:
             result = run_once(engine, config, predict_proba)
             print(format_result(result))

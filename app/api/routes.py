@@ -7,23 +7,27 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.schemas import CustomerFeatures, PredictionResponse
 from app.db.models import PredictionEvent
+from app.monitoring.metrics import (
+    CONTENT_TYPE_LATEST,
+    prediction_log_failures_total,
+    predictions_total,
+    render_metrics,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-prediction_log_error_count = 0
 
 
 def log_prediction(event: dict[str, Any], session_factory: Any) -> bool:
     """Persist one prediction event, rolling back and reporting failures."""
-    global prediction_log_error_count
     if session_factory is None:
-        prediction_log_error_count += 1
+        prediction_log_failures_total.inc()
         logger.error(
             "prediction_event_insert_failed",
             extra={"request_id": event["request_id"], "event": "prediction_event_insert_failed"},
@@ -36,7 +40,7 @@ def log_prediction(event: dict[str, Any], session_factory: Any) -> bool:
         return True
     except SQLAlchemyError:
         session.rollback()
-        prediction_log_error_count += 1
+        prediction_log_failures_total.inc()
         logger.exception(
             "prediction_event_insert_failed",
             extra={"request_id": event["request_id"], "event": "prediction_event_insert_failed"},
@@ -56,6 +60,7 @@ def predict(features: CustomerFeatures, request: Request) -> PredictionResponse:
     started = time.perf_counter()
     feature_payload = features.model_dump()
     predicted_class, probability = model_store.predict(feature_payload)
+    predictions_total.labels(predicted_class=str(predicted_class)).inc()
     prediction_id = uuid4()
     log_prediction(
         {
@@ -116,7 +121,6 @@ def model_info(request: Request) -> dict[str, str | float]:
 
 
 @router.get("/metrics")
-def metrics() -> dict[str, str]:
-    """Placeholder metrics endpoint until observability is implemented."""
-    # Part 5 will expose Prometheus-compatible metrics here.
-    return {"status": "metrics placeholder"}
+def metrics() -> Response:
+    """Return Prometheus metrics for the API process."""
+    return Response(content=render_metrics(), media_type=CONTENT_TYPE_LATEST)

@@ -15,6 +15,11 @@ from app.core.config import Settings
 from app.core.logging import configure_logging, get_logger, log_event
 from app.core.model_loader import ModelStore
 from app.db.session import create_db_engine, create_session_factory
+from app.monitoring.metrics import (
+    bounded_endpoint_label,
+    record_api_request,
+    set_active_model_version,
+)
 
 logger = get_logger(__name__)
 
@@ -29,8 +34,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.model_store = None
         application.state.db_engine = None
         application.state.session_factory = None
+        set_active_model_version(None)
         try:
             application.state.model_store = ModelStore(runtime_settings.model_dir)
+            set_active_model_version(application.state.model_store.model_version)
         except (FileNotFoundError, OSError, ValueError) as exc:
             logger.error(
                 "model_load_failed",
@@ -58,18 +65,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request.state.request_id = request_id
         request.state.event_time = datetime.now(timezone.utc)
         started = time.perf_counter()
-        max_body_bytes = (settings or Settings()).max_body_bytes
-        content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > max_body_bytes:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Request body exceeds MAX_BODY_BYTES", "request_id": request_id},
-                headers={"X-Request-ID": request_id},
-            )
         try:
-            body = await request.body()
-            if len(body) > max_body_bytes:
-                return JSONResponse(
+            max_body_bytes = (settings or Settings()).max_body_bytes
+            content_length = request.headers.get("content-length")
+            if content_length and int(content_length) > max_body_bytes:
+                response = JSONResponse(
                     status_code=413,
                     content={
                         "detail": "Request body exceeds MAX_BODY_BYTES",
@@ -77,7 +77,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     },
                     headers={"X-Request-ID": request_id},
                 )
-            response = await call_next(request)
+            else:
+                body = await request.body()
+                if len(body) > max_body_bytes:
+                    response = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": "Request body exceeds MAX_BODY_BYTES",
+                            "request_id": request_id,
+                        },
+                        headers={"X-Request-ID": request_id},
+                    )
+                else:
+                    response = await call_next(request)
         except Exception:
             log_event(
                 logger,
@@ -86,11 +98,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request_id=request_id,
                 event="request_failed",
             )
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=500,
                 content={"detail": "Internal server error", "request_id": request_id},
                 headers={"X-Request-ID": request_id},
             )
+
+        route = request.scope.get("route")
+        endpoint = bounded_endpoint_label(getattr(route, "path", None), request.url.path)
+        elapsed_seconds = time.perf_counter() - started
+        record_api_request(endpoint, response.status_code, elapsed_seconds)
         response.headers["X-Request-ID"] = request_id
         log_event(
             logger,
@@ -99,7 +116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request_id=request_id,
             event="request_completed",
             status_code=response.status_code,
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            latency_ms=round(elapsed_seconds * 1000, 3),
         )
         return response
 

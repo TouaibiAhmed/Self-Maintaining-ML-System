@@ -1,0 +1,14 @@
+route:
+  receiver: alert-webhook
+  group_by:
+    - alertname
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: alert-webhook
+    webhook_configs:
+      - url: http://alert-receiver:8002/alerts
+        send_resolved: true
+

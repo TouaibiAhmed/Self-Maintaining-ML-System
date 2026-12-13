@@ -1,0 +1,69 @@
+groups:
+  - name: ml-system
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(api_errors_total[5m]))
+            /
+            clamp_min(sum(rate(api_requests_total[5m])), 1e-9)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: API error ratio is above 5%
+          description: >-
+            Check API logs, database availability, request validation failures, and the
+            api scrape target before taking action.
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(api_request_latency_seconds_bucket[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: API p95 latency is above one second
+          description: >-
+            Check API CPU and memory, model inference time, database persistence latency,
+            and the latency histogram scrape.
+
+      - alert: StaleMonitoring
+        expr: |
+          (time() - last_monitor_success_timestamp_seconds > 900)
+          or absent(last_monitor_success_timestamp_seconds)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Monitoring has not reported a recent successful run
+          description: >-
+            Check that the host monitoring job is running, its database connection works,
+            and Prometheus can scrape host.docker.internal:8001.
+
+      - alert: DriftDetected
+        expr: drift_detected == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Input feature drift detected
+          description: >-
+            This alert starts an investigation and does not deploy a model. Review the
+            Evidently report, affected features, data quality, and labeled performance.
+
+      - alert: PerformanceDegradation
+        expr: labeled_f1 < 0.60 and labeled_sample_count >= 100
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: Labeled F1 is below the configured 0.60 floor
+          description: >-
+            Check the labeled sample count and label coverage, compare recent and baseline
+            performance, and inspect class and contract-segment metrics. The alert floor
+            (0.60) and MIN_LABELS (100) should stay aligned with the reviewed policy.

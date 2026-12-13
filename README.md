@@ -44,6 +44,12 @@ The planned system separates:
 - traffic and delayed-label simulation;
 - Prometheus, Grafana, Alertmanager, MLflow, and Docker Compose integration.
 
+The API exposes Prometheus metrics at `http://127.0.0.1:8000/metrics`. The
+monitoring process publishes its own drift and labeled-performance metrics on
+`http://127.0.0.1:8001/metrics`; start its continuous job with
+`python -m app.monitoring.run_monitor --loop`. The Prometheus client dependency
+is pinned in `requirements.txt`.
+
 **TODO:** add the finalized component diagram and service configuration.
 
 ## How to run
@@ -69,8 +75,64 @@ unknown-category handling. The logistic regression baseline uses
 `class_weight="balanced"` to account for churn class imbalance. The validation
 split selects a fixed probability threshold; the test split is evaluated once.
 
-**TODO:** document the Docker Compose startup command, API health checks, and
-full experiment workflow.
+### Local monitoring and alerting stack
+
+The API and monitoring process run on Windows during development. Start them
+so they listen on the host gateway address that Docker Desktop resolves as
+`host.docker.internal`:
+
+```powershell
+uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+python -m app.monitoring.run_monitor --loop
+```
+
+The monitoring exporter listens on `0.0.0.0:8001`. These host listeners are
+needed for container scraping; restrict inbound access to ports 8000 and 8001
+with Windows Defender Firewall for your development network.
+
+Start the infrastructure from another PowerShell terminal. The Compose
+PostgreSQL port is localhost-only on port 5434; wait for its health check and
+apply migrations before starting the webhook receiver:
+
+```powershell
+docker compose up -d postgres
+$postgresId = docker compose ps -q postgres
+if (-not $postgresId) { throw "PostgreSQL container was not created." }
+while ((docker inspect --format '{{.State.Health.Status}}' $postgresId) -ne 'healthy') {
+    Start-Sleep -Seconds 2
+}
+python scripts\initialize_db.py
+docker compose up --build -d alert-receiver alertmanager prometheus grafana
+docker compose ps
+```
+
+The `.env.example` contains placeholder values. Change `GRAFANA_ADMIN_PASSWORD`
+in your local `.env` before first use; do not commit `.env`. Prometheus scrapes
+the host API and monitor at 15-second intervals. The alert rules use the
+configured operational defaults of `MIN_LABELS=100` and an F1 alert floor of
+`0.60`; review `monitoring/alert_rules.yml` if the accepted policy changes.
+The floor is a monitoring alert threshold, not a model-promotion decision.
+`DriftDetected` starts an investigation and never deploys a model.
+
+Open these local-only URLs:
+
+- Grafana: <http://127.0.0.1:3000> (credentials from `.env`)
+- Prometheus: <http://127.0.0.1:9090>
+- Alertmanager: <http://127.0.0.1:9093>
+- Alert receiver health: <http://127.0.0.1:8002/health>
+- API metrics: <http://127.0.0.1:8000/metrics>
+- Monitoring metrics: <http://127.0.0.1:8001/metrics>
+
+The provisioned Grafana dashboard is named **Self-Maintaining ML System**.
+The F1 panel displays `Unknown` in neutral gray when labeled performance is
+unavailable; measured F1 below the alert floor is colored red. Alertmanager
+webhooks are deduplicated and stored in `alert_events`; they do not trigger
+Airflow or retraining in this milestone.
+
+Stop the Compose services with `docker compose down`; named volumes retain
+PostgreSQL, Prometheus, Grafana, and Alertmanager data. To remove the persisted
+metrics and dashboards, remove those specific named volumes only after deciding
+the saved data is no longer needed.
 
 ## Limitations
 

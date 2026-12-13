@@ -1,10 +1,13 @@
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
 from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.main import create_app
 from app.core.config import Settings
@@ -69,6 +72,11 @@ class RecordingSession:
         pass
 
 
+class FailingSession(RecordingSession):
+    def commit(self) -> None:
+        raise SQLAlchemyError("simulated database failure")
+
+
 @contextmanager
 def _client(settings: Settings) -> Iterator[TestClient]:
     application = create_app(settings)
@@ -124,3 +132,77 @@ def test_model_load_failure_returns_503(tmp_path: Path) -> None:
 
     assert ready.status_code == 503
     assert prediction.status_code == 503
+
+
+def test_metrics_include_prediction_and_bounded_labels(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        prediction = client.post("/predict", json=_features())
+        invalid = client.post("/predict", json={})
+        metrics = client.get("/metrics")
+
+    assert prediction.status_code == 200
+    assert invalid.status_code == 422
+    assert metrics.status_code == 200
+    assert metrics.headers["content-type"].startswith("text/plain")
+
+    samples = [
+        sample
+        for family in text_string_to_metric_families(metrics.text)
+        for sample in family.samples
+    ]
+    sample_names = {sample.name for sample in samples}
+    assert {
+        "api_requests_total",
+        "api_errors_total",
+        "api_request_latency_seconds_bucket",
+        "api_request_latency_seconds_sum",
+        "api_request_latency_seconds_count",
+        "predictions_total",
+        "prediction_log_failures_total",
+        "model_info",
+    } <= sample_names
+
+    request_sample = next(
+        sample
+        for sample in samples
+        if sample.name == "api_requests_total"
+        and sample.labels.get("endpoint") == "/predict"
+        and sample.labels.get("status") == "200"
+    )
+    assert request_sample.value >= 1
+    assert any(
+        sample.name == "predictions_total"
+        and sample.labels.get("predicted_class") in {"0", "1"}
+        and sample.value >= 1
+        for sample in samples
+    )
+    assert all(
+        not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            value,
+            re.IGNORECASE,
+        )
+        for sample in samples
+        for value in sample.labels.values()
+    )
+    assert all(
+        key not in {"request_id", "prediction_id", "customer_id"}
+        for sample in samples
+        for key in sample.labels
+    )
+
+
+def test_prediction_persistence_failure_is_counted_without_failing_request(
+    tmp_path: Path,
+) -> None:
+    with _client(_settings(tmp_path)) as client:
+        client.app.state.session_factory = lambda: FailingSession(client.logged_events)
+        prediction = client.post("/predict", json=_features())
+        metrics = client.get("/metrics")
+
+    assert prediction.status_code == 200
+    assert any(
+        sample.name == "prediction_log_failures_total" and sample.value >= 1
+        for family in text_string_to_metric_families(metrics.text)
+        for sample in family.samples
+    )
