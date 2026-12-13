@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+import numpy as np
 import pandas as pd
 from pandera import Check, Column, DataFrameSchema
+
+from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, EXPECTED_FEATURE_DTYPES
 
 REQUIRED_COLUMNS = [
     "customerID",
@@ -36,6 +42,140 @@ NUMERIC_COLUMNS = {
     "TotalCharges": float,
     "Churn": int,
 }
+
+TRAINING_REQUIRED_COLUMNS = [
+    "prediction_id",
+    "event_time",
+    *EXPECTED_FEATURE_COLUMNS,
+    "Churn",
+]
+
+
+@dataclass(frozen=True)
+class TrainingFrameReport:
+    """Structured validation result for a labeled retraining frame."""
+
+    is_valid: bool
+    row_count: int
+    class_counts: dict[int, int]
+    errors: tuple[str, ...]
+    missing_counts: dict[str, int]
+    duplicate_prediction_ids: int
+
+    @property
+    def valid(self) -> bool:
+        """Alias for callers that prefer a concise validity attribute."""
+        return self.is_valid
+
+
+def _minimum(cfg: Any, name: str) -> int:
+    if isinstance(cfg, Mapping):
+        value = cfg.get(name, cfg.get(name.upper()))
+    else:
+        value = getattr(cfg, name, getattr(cfg, name.upper(), None))
+    if value is None:
+        raise ValueError(f"Training validation config is missing {name}.")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"Training validation config {name} must be a positive integer.")
+    return value
+
+
+def validate_training_frame(df: pd.DataFrame, cfg: Any) -> TrainingFrameReport:
+    """Validate retraining rows and return all discovered issues in a report."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas DataFrame.")
+
+    errors: list[str] = []
+    missing_columns = [column for column in TRAINING_REQUIRED_COLUMNS if column not in df]
+    if missing_columns:
+        errors.append(f"Missing required columns: {', '.join(missing_columns)}.")
+
+    available = [column for column in TRAINING_REQUIRED_COLUMNS if column in df]
+    missing_counts = {
+        column: int(df[column].isna().sum())
+        for column in available
+        if df[column].isna().any()
+    }
+    if missing_counts:
+        errors.append(
+            "Missing values found: "
+            + ", ".join(f"{column}={count}" for column, count in missing_counts.items())
+            + "."
+        )
+
+    duplicate_count = 0
+    if "prediction_id" in df:
+        duplicate_count = int(df["prediction_id"].duplicated(keep=False).sum())
+        if duplicate_count:
+            errors.append(f"Duplicate prediction_id values found in {duplicate_count} rows.")
+        if not df["prediction_id"].map(lambda value: isinstance(value, str)).all():
+            errors.append("prediction_id values must be strings.")
+        elif df["prediction_id"].str.strip().eq("").any():
+            errors.append("prediction_id values must not be empty.")
+
+    if "event_time" in df:
+        if not pd.api.types.is_datetime64_any_dtype(df["event_time"].dtype):
+            errors.append("event_time must have a datetime dtype.")
+        elif df["event_time"].dt.tz is None:
+            errors.append("event_time must use a timezone-aware datetime dtype.")
+
+    for column, dtype in EXPECTED_FEATURE_DTYPES.items():
+        if column not in df:
+            continue
+        values = df[column]
+        if dtype == "object":
+            if not values.map(lambda value: isinstance(value, str)).all():
+                errors.append(f"{column} must contain text values.")
+            elif values.str.strip().eq("").any():
+                errors.append(f"{column} values must not be empty.")
+            continue
+        if not pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(
+            values.dtype
+        ):
+            errors.append(f"{column} must have a numeric dtype.")
+            continue
+        numeric = pd.to_numeric(values, errors="coerce")
+        if dtype == "int64" and not np.equal(numeric, np.floor(numeric)).all():
+            errors.append(f"{column} must contain integer values.")
+        if column == "SeniorCitizen" and not numeric.isin([0, 1]).all():
+            errors.append("SeniorCitizen values must be 0 or 1.")
+        if column in {"tenure", "MonthlyCharges", "TotalCharges"} and (numeric < 0).any():
+            errors.append(f"{column} values must be greater than or equal to 0.")
+
+    if "Churn" in df:
+        churn = df["Churn"]
+        if not pd.api.types.is_integer_dtype(churn.dtype) or pd.api.types.is_bool_dtype(
+            churn.dtype
+        ):
+            errors.append("Churn must have an integer dtype.")
+        elif not churn.isin([0, 1]).all():
+            errors.append("Churn values must be 0 or 1.")
+
+    class_counts: dict[int, int] = {}
+    if "Churn" in df:
+        for label in (0, 1):
+            class_counts[label] = int((df["Churn"] == label).sum())
+
+    minimum_rows = _minimum(cfg, "min_new_labels")
+    minimum_per_class = _minimum(cfg, "min_per_class")
+    if len(df) < minimum_rows:
+        errors.append(f"Too few rows: found {len(df)}, require at least {minimum_rows}.")
+    for label in (0, 1):
+        count = class_counts.get(label, 0)
+        if count < minimum_per_class:
+            errors.append(
+                f"Too few rows for Churn={label}: found {count}, "
+                f"require at least {minimum_per_class}."
+            )
+
+    return TrainingFrameReport(
+        is_valid=not errors,
+        row_count=len(df),
+        class_counts=class_counts,
+        errors=tuple(errors),
+        missing_counts=missing_counts,
+        duplicate_prediction_ids=duplicate_count,
+    )
 
 
 def build_schema(reference: pd.DataFrame) -> DataFrameSchema:

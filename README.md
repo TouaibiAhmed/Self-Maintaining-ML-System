@@ -114,6 +114,45 @@ configured operational defaults of `MIN_LABELS=100` and an F1 alert floor of
 The floor is a monitoring alert threshold, not a model-promotion decision.
 `DriftDetected` starts an investigation and never deploys a model.
 
+### Manual retraining and promotion
+
+The `.env.example` gate values mirror `docs/acceptance_policy.md`. After new
+prediction events have received ground-truth labels, run:
+
+```powershell
+python simulator\replay.py --scenario baseline --n-rows 1500 --rate 40 --seed 20261213
+python simulator\replay.py --scenario concept_drift --n-rows 1500 --rate 40 --seed 20261214
+python simulator\deliver_labels.py --min-age-minutes 0
+python scripts\retrain_model.py
+```
+
+The replay commands above demonstrate initial data generation; do not replay
+the same predictions for subsequent retraining attempts. Future runs require
+new labeled predictions from the traffic simulator or production.
+
+The retraining command uses labeled events for candidate training and the
+shared evaluation holdout, but it requires the configured minimum number of
+newly labeled rows (and per-class minimums) since the last actual attempt. It
+checks cooldown before training, validates and
+snapshots labeled data under `data/processed/snapshots/<dataset_version>/`,
+selects a candidate threshold on validation data, then evaluates the candidate
+and current champion on the same untouched holdout. The oldest 70% of labeled
+events form the new training part; the newest 30% are reserved as its
+time-aware evaluation holdout. Each snapshot's manifest records the Parquet
+SHA-256, class counts, row count, and event-time range.
+Promotion requires every policy gate to pass, including the paired 95%
+bootstrap interval and Contract-segment F1 checks. Rejected candidates remain
+unpromoted; the run, evaluations, and decision are recorded in PostgreSQL.
+Every retraining state transition is appended to the run's audit details. This
+manual workflow does not use Airflow or MLflow.
+
+On promotion, only `MODEL_DIR` in the local `.env` is atomically updated. The
+API does not hot-swap models: restart it to load the new version. Keep older
+versioned artifacts for rollback, and point `MODEL_DIR` back to the prior
+artifact before restarting if needed. A process-level `MODEL_DIR` environment
+override takes precedence over `.env`; remove or update that override before
+restarting the API.
+
 Open these local-only URLs:
 
 - Grafana: <http://127.0.0.1:3000> (credentials from `.env`)

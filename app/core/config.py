@@ -45,6 +45,30 @@ class Settings(BaseSettings):
     monitor_interval_seconds: PositiveInt = Field(
         default=300, description="Seconds between monitoring runs in --loop mode"
     )
+    gate_f1_margin: float = Field(
+        default=0.01, ge=0, description="Required candidate F1 gain over the champion"
+    )
+    gate_noninferiority_tol: float = Field(
+        default=0.005, ge=0, description="Allowed candidate F1 loss when recall improves"
+    )
+    gate_recall_floor: float = Field(
+        default=0.60, ge=0, le=1, description="Minimum candidate churn recall"
+    )
+    min_new_labels: PositiveInt = Field(
+        default=200, description="Minimum newly labeled rows since the previous run"
+    )
+    min_per_class: PositiveInt = Field(
+        default=30, description="Minimum newly labeled rows from each class"
+    )
+    gate_segment_max_drop: float = Field(
+        default=0.05, ge=0, le=1, description="Maximum allowed Contract-segment F1 loss"
+    )
+    cooldown_hours: PositiveInt = Field(
+        default=24, description="Minimum hours between retraining attempts"
+    )
+    bootstrap_n: PositiveInt = Field(
+        default=1000, description="Number of paired bootstrap resamples"
+    )
 
     @model_validator(mode="after")
     def validate_monitor_window(self) -> "Settings":
