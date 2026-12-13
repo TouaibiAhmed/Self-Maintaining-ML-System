@@ -23,6 +23,7 @@ DEFAULT_SNAPSHOT_ROOT = Path("data/processed/snapshots")
 DATASET_COLUMNS = [
     "prediction_id",
     "event_time",
+    "label_time",
     *EXPECTED_FEATURE_COLUMNS,
     "Churn",
 ]
@@ -64,6 +65,7 @@ def _records_to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
             {
                 "prediction_id": str(row["prediction_id"]),
                 "event_time": row["event_time"],
+                "label_time": row["label_time"],
                 **payload,
                 "Churn": int(row["observed_label"]),
             }
@@ -86,6 +88,7 @@ def fetch_eligible_labeled_data(
             PredictionEvent.event_time,
             PredictionEvent.feature_payload,
             OutcomeLabel.observed_label,
+            OutcomeLabel.label_time,
         )
         .join(OutcomeLabel, OutcomeLabel.prediction_id == PredictionEvent.prediction_id)
         .order_by(PredictionEvent.event_time, PredictionEvent.prediction_id)

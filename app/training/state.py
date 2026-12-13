@@ -31,7 +31,10 @@ class RetrainingState(str, Enum):
 
 
 _ALLOWED_TRANSITIONS = {
-    RetrainingState.IDLE: {RetrainingState.DATA_CHECK},
+    RetrainingState.IDLE: {
+        RetrainingState.DATA_CHECK,
+        RetrainingState.FAILED_TRAINING,
+    },
     RetrainingState.DATA_CHECK: {
         RetrainingState.REJECTED_DATA,
         RetrainingState.TRAINING,

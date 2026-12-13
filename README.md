@@ -123,7 +123,7 @@ prediction events have received ground-truth labels, run:
 python simulator\replay.py --scenario baseline --n-rows 1500 --rate 40 --seed 20261213
 python simulator\replay.py --scenario concept_drift --n-rows 1500 --rate 40 --seed 20261214
 python simulator\deliver_labels.py --min-age-minutes 0
-python scripts\retrain_model.py
+python -m app.training.run_retraining --trigger manual
 ```
 
 The replay commands above demonstrate initial data generation; do not replay
@@ -132,11 +132,11 @@ new labeled predictions from the traffic simulator or production.
 
 The retraining command uses labeled events for candidate training and the
 shared evaluation holdout, but it requires the configured minimum number of
-newly labeled rows (and per-class minimums) since the last actual attempt. It
-checks cooldown before training, validates and
-snapshots labeled data under `data/processed/snapshots/<dataset_version>/`,
-selects a candidate threshold on validation data, then evaluates the candidate
-and current champion on the same untouched holdout. The oldest 70% of labeled
+newly labeled rows (and per-class minimums) since the last non-failed run. It
+checks cooldown before training, validates and snapshots labeled data under
+`data/processed/snapshots/<dataset_version>/`, trains a candidate using the
+baseline pipeline and a fixed 0.5 threshold, then evaluates the candidate and
+current champion on the same untouched holdout. The oldest 70% of labeled
 events form the new training part; the newest 30% are reserved as its
 time-aware evaluation holdout. Each snapshot's manifest records the Parquet
 SHA-256, class counts, row count, and event-time range.
@@ -146,12 +146,10 @@ unpromoted; the run, evaluations, and decision are recorded in PostgreSQL.
 Every retraining state transition is appended to the run's audit details. This
 manual workflow does not use Airflow or MLflow.
 
-On promotion, only `MODEL_DIR` in the local `.env` is atomically updated. The
-API does not hot-swap models: restart it to load the new version. Keep older
-versioned artifacts for rollback, and point `MODEL_DIR` back to the prior
-artifact before restarting if needed. A process-level `MODEL_DIR` environment
-override takes precedence over `.env`; remove or update that override before
-restarting the API.
+On promotion, `artifacts\champion.json` is atomically updated and the previous
+champion is preserved in `artifacts\last_known_good.json`. The API does not
+hot-swap models: set `MODEL_DIR` to the promoted artifact and restart the API
+to serve it. Keep older versioned artifacts for rollback.
 
 Open these local-only URLs:
 

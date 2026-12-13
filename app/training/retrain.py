@@ -707,7 +707,7 @@ def _run_locked(
         categorical_columns = [
             column for column in EXPECTED_FEATURE_COLUMNS if column not in numeric_columns
         ]
-        pipeline = _make_pipeline(numeric_columns, categorical_columns)
+        pipeline = _make_pipeline(numeric_columns, categorical_columns, seed=config.seed)
         pipeline.fit(train_frame[EXPECTED_FEATURE_COLUMNS], train_frame["Churn"])
 
         validation_probabilities = pipeline.predict_proba(

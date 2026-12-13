@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
+import os
 import platform
+import shutil
 import subprocess
+import tempfile
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version as package_version
@@ -31,6 +36,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, EXPECTED_FEATURE_DTYPES
 from app.training.data_prep import clean, load_raw
 from app.training.data_validation import REQUIRED_COLUMNS, validate_cleaned
 
@@ -39,6 +45,7 @@ DEFAULT_ARTIFACTS_PATH = Path("artifacts")
 DEFAULT_PRODUCTION_POOL_PATH = Path("data/processed/production_pool.csv")
 DEFAULT_REFERENCE_PATH = Path("data/reference/reference.parquet")
 DEFAULT_SEED = 42
+DEFAULT_CANDIDATE_TIMEOUT_SECONDS = 300
 THRESHOLD_GRID = (0.30, 0.40, 0.50, 0.60, 0.70)
 
 
@@ -117,7 +124,11 @@ def _metrics(y_true: pd.Series, probabilities: np.ndarray, threshold: float) -> 
     }
 
 
-def _make_pipeline(numeric_columns: list[str], categorical_columns: list[str]) -> Pipeline:
+def _make_pipeline(
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+    seed: int | None = None,
+) -> Pipeline:
     numeric = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
@@ -139,9 +150,207 @@ def _make_pipeline(numeric_columns: list[str], categorical_columns: list[str]) -
     return Pipeline(
         [
             ("preprocess", preprocess),
-            ("classifier", LogisticRegression(class_weight="balanced", max_iter=1000)),
+            (
+                "classifier",
+                LogisticRegression(class_weight="balanced", max_iter=1000, random_state=seed),
+            ),
         ]
     )
+
+
+def _candidate_training_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    required = {*EXPECTED_FEATURE_DTYPES, "Churn"}
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(f"Candidate training data is missing columns: {', '.join(missing)}.")
+    if frame.empty:
+        raise ValueError("Candidate training data must contain at least one row.")
+    if frame["Churn"].isna().any() or not frame["Churn"].isin([0, 1]).all():
+        raise ValueError("Candidate training labels must be non-missing values in {0, 1}.")
+
+    features = frame[EXPECTED_FEATURE_COLUMNS].copy()
+    for column, dtype in EXPECTED_FEATURE_DTYPES.items():
+        if dtype == "object":
+            if features[column].isna().any():
+                raise ValueError(f"Candidate training feature {column} contains missing values.")
+            features[column] = features[column].astype("object")
+        else:
+            features[column] = pd.to_numeric(features[column], errors="raise").astype(dtype)
+    features["Churn"] = frame["Churn"].astype("int64")
+    if features["Churn"].nunique() != 2:
+        raise ValueError("Candidate training data must contain both churn classes.")
+    return features
+
+
+def _train_candidate_worker(
+    snapshot_path: str,
+    base_path: str,
+    artifact_dir: str,
+    seed: int,
+    dataset_hash: str,
+    version: str,
+) -> None:
+    """Fit and package a candidate in a child process that the parent can time out."""
+    snapshot = _candidate_training_frame(pd.read_parquet(snapshot_path))
+    base = _candidate_training_frame(pd.read_parquet(base_path))
+    combined = pd.concat([base, snapshot], ignore_index=True)
+    numeric_columns = [
+        column
+        for column, dtype in EXPECTED_FEATURE_DTYPES.items()
+        if dtype != "object"
+    ]
+    categorical_columns = [
+        column for column in EXPECTED_FEATURE_COLUMNS if column not in numeric_columns
+    ]
+    pipeline = _make_pipeline(numeric_columns, categorical_columns, seed=seed)
+    pipeline.fit(combined[EXPECTED_FEATURE_COLUMNS], combined["Churn"])
+
+    timestamp = datetime.now(timezone.utc)
+    destination = Path(artifact_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    joblib.dump(pipeline, destination / "model.joblib")
+    _write_json(
+        destination / "metrics.json",
+        {
+            "threshold": 0.5,
+            "sample_count": len(combined),
+            "training_rows": {
+                "base": len(base),
+                "new": len(snapshot),
+                "combined": len(combined),
+            },
+            "evaluation_status": "not_evaluated_on_training_data",
+        },
+    )
+    _write_json(
+        destination / "feature_schema.json",
+        {"columns": EXPECTED_FEATURE_COLUMNS, "dtypes": EXPECTED_FEATURE_DTYPES},
+    )
+    _write_json(
+        destination / "run_metadata.json",
+        {
+            "seed": seed,
+            "dataset_sha256": dataset_hash,
+            "git_commit": _git_commit(),
+            "python_version": platform.python_version(),
+            "library_versions": {
+                "numpy": np.__version__,
+                "pandas": pd.__version__,
+                "scikit-learn": sklearn.__version__,
+                "joblib": package_version("joblib"),
+            },
+            "split_sizes": {
+                "base_train": len(base),
+                "snapshot_train": len(snapshot),
+                "combined_train": len(combined),
+            },
+            "timestamp_utc": timestamp.isoformat(),
+            "candidate_version": version,
+        },
+    )
+
+
+def train_candidate(
+    snapshot_train_df: pd.DataFrame,
+    base_train_df: pd.DataFrame,
+    seed: int,
+    *,
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_PATH,
+    dataset_hash: str | None = None,
+    timeout_seconds: int = DEFAULT_CANDIDATE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Train a candidate on base plus new data with a hard process timeout.
+
+    Candidate thresholds are fixed at 0.5; candidate training rows are never
+    used to choose a threshold or report performance metrics.
+    """
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("seed must be a non-negative integer.")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or timeout_seconds < 1
+    ):
+        raise ValueError("timeout_seconds must be a positive integer.")
+    snapshot = _candidate_training_frame(snapshot_train_df)
+    base = _candidate_training_frame(base_train_df)
+
+    root = Path(artifacts_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    version = f"{timestamp}-{uuid.uuid4().hex[:8]}"
+    final_dir = root / version
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=root))
+    if dataset_hash is None:
+        digest = hashlib.sha256()
+        for frame in (base, snapshot):
+            payload = frame.to_parquet(index=False, engine="pyarrow")
+            digest.update(payload)
+        dataset_hash = digest.hexdigest()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ml-candidate-") as input_dir:
+            snapshot_path = Path(input_dir) / "snapshot.parquet"
+            base_path = Path(input_dir) / "base.parquet"
+            snapshot.to_parquet(snapshot_path, index=False)
+            base.to_parquet(base_path, index=False)
+
+            process = multiprocessing.get_context("spawn").Process(
+                target=_train_candidate_worker,
+                args=(
+                    str(snapshot_path),
+                    str(base_path),
+                    str(staging_dir),
+                    seed,
+                    dataset_hash,
+                    version,
+                ),
+            )
+            process.start()
+            process.join(timeout_seconds)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+                raise TimeoutError(
+                    f"Candidate training exceeded {timeout_seconds} seconds."
+                )
+            if process.exitcode != 0:
+                raise RuntimeError(
+                    f"Candidate training subprocess failed with exit code {process.exitcode}."
+                )
+
+        required_files = {
+            "model.joblib",
+            "metrics.json",
+            "feature_schema.json",
+            "run_metadata.json",
+        }
+        missing_files = sorted(
+            name for name in required_files if not (staging_dir / name).is_file()
+        )
+        if missing_files:
+            raise RuntimeError(
+                f"Candidate artifact is incomplete: {', '.join(missing_files)}."
+            )
+        if final_dir.exists():
+            raise FileExistsError(f"Candidate version already exists: {final_dir}")
+        os.replace(staging_dir, final_dir)
+    except Exception:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        raise
+
+    metrics = json.loads((final_dir / "metrics.json").read_text(encoding="utf-8"))
+    metadata = json.loads((final_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    return {
+        "candidate_version": version,
+        "artifact_path": final_dir,
+        "metrics": metrics,
+        "metadata": metadata,
+    }
 
 
 def train(config: TrainConfig | Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -181,7 +390,7 @@ def train(config: TrainConfig | Mapping[str, Any] | None = None) -> dict[str, An
         column for column in feature_columns if pd.api.types.is_numeric_dtype(cleaned[column])
     ]
     categorical_columns = [column for column in feature_columns if column not in numeric_columns]
-    pipeline = _make_pipeline(numeric_columns, categorical_columns)
+    pipeline = _make_pipeline(numeric_columns, categorical_columns, seed=settings.seed)
     pipeline.fit(train_df[feature_columns], train_df["Churn"])
 
     validation_probabilities = pipeline.predict_proba(validation_df[feature_columns])[:, 1]

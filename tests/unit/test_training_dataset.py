@@ -42,6 +42,11 @@ def test_validate_training_frame_reports_success(labeled_frame: pd.DataFrame) ->
             "tenure must have a numeric dtype",
         ),
         (
+            lambda frame: frame.assign(tenure=frame["tenure"].astype(float)),
+            "tenure must have an integer dtype",
+        ),
+        (lambda frame: frame.assign(tenure=73), "tenure values must be between 0 and 72"),
+        (
             lambda frame: pd.concat([frame, frame.iloc[[0]]], ignore_index=True),
             "Duplicate prediction_id values",
         ),

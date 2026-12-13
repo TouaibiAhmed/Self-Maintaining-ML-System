@@ -61,6 +61,21 @@ class TrainingFrameReport:
     errors: tuple[str, ...]
     missing_counts: dict[str, int]
     duplicate_prediction_ids: int
+    data_errors: tuple[str, ...]
+    minimum_errors: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible validation evidence for run records."""
+        return {
+            "is_valid": self.is_valid,
+            "row_count": self.row_count,
+            "class_counts": {str(label): count for label, count in self.class_counts.items()},
+            "errors": list(self.errors),
+            "data_errors": list(self.data_errors),
+            "minimum_errors": list(self.minimum_errors),
+            "missing_counts": self.missing_counts,
+            "duplicate_prediction_ids": self.duplicate_prediction_ids,
+        }
 
     @property
     def valid(self) -> bool:
@@ -80,7 +95,14 @@ def _minimum(cfg: Any, name: str) -> int:
     return value
 
 
-def validate_training_frame(df: pd.DataFrame, cfg: Any) -> TrainingFrameReport:
+def validate_training_frame(
+    df: pd.DataFrame,
+    cfg: Any,
+    *,
+    minimum_rows: int | None = None,
+    minimum_per_class: int | None = None,
+    check_class_counts: bool = True,
+) -> TrainingFrameReport:
     """Validate retraining rows and return all discovered issues in a report."""
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
@@ -134,12 +156,20 @@ def validate_training_frame(df: pd.DataFrame, cfg: Any) -> TrainingFrameReport:
         ):
             errors.append(f"{column} must have a numeric dtype.")
             continue
+        if dtype == "int64" and not pd.api.types.is_integer_dtype(values.dtype):
+            errors.append(f"{column} must have an integer dtype.")
+            continue
+        if dtype == "float64" and not pd.api.types.is_float_dtype(values.dtype):
+            errors.append(f"{column} must have a floating-point dtype.")
+            continue
         numeric = pd.to_numeric(values, errors="coerce")
-        if dtype == "int64" and not np.equal(numeric, np.floor(numeric)).all():
-            errors.append(f"{column} must contain integer values.")
+        if not np.isfinite(numeric.to_numpy(dtype=np.float64, na_value=np.nan)).all():
+            errors.append(f"{column} values must be finite.")
         if column == "SeniorCitizen" and not numeric.isin([0, 1]).all():
             errors.append("SeniorCitizen values must be 0 or 1.")
-        if column in {"tenure", "MonthlyCharges", "TotalCharges"} and (numeric < 0).any():
+        if column == "tenure" and not numeric.between(0, 72).all():
+            errors.append("tenure values must be between 0 and 72.")
+        if column in {"MonthlyCharges", "TotalCharges"} and (numeric < 0).any():
             errors.append(f"{column} values must be greater than or equal to 0.")
 
     if "Churn" in df:
@@ -156,17 +186,37 @@ def validate_training_frame(df: pd.DataFrame, cfg: Any) -> TrainingFrameReport:
         for label in (0, 1):
             class_counts[label] = int((df["Churn"] == label).sum())
 
-    minimum_rows = _minimum(cfg, "min_new_labels")
-    minimum_per_class = _minimum(cfg, "min_per_class")
-    if len(df) < minimum_rows:
-        errors.append(f"Too few rows: found {len(df)}, require at least {minimum_rows}.")
-    for label in (0, 1):
-        count = class_counts.get(label, 0)
-        if count < minimum_per_class:
-            errors.append(
-                f"Too few rows for Churn={label}: found {count}, "
-                f"require at least {minimum_per_class}."
-            )
+    data_errors = tuple(errors)
+    required_rows = (
+        _minimum(cfg, "min_new_labels") if minimum_rows is None else minimum_rows
+    )
+    required_per_class = (
+        _minimum(cfg, "min_per_class")
+        if minimum_per_class is None
+        else minimum_per_class
+    )
+    if isinstance(required_rows, bool) or not isinstance(required_rows, int) or required_rows < 1:
+        raise ValueError("minimum_rows must be a positive integer.")
+    if (
+        isinstance(required_per_class, bool)
+        or not isinstance(required_per_class, int)
+        or required_per_class < 1
+    ):
+        raise ValueError("minimum_per_class must be a positive integer.")
+    minimum_errors: list[str] = []
+    if len(df) < required_rows:
+        minimum_errors.append(
+            f"Too few rows: found {len(df)}, require at least {required_rows}."
+        )
+    if check_class_counts:
+        for label in (0, 1):
+            count = class_counts.get(label, 0)
+            if count < required_per_class:
+                minimum_errors.append(
+                    f"Too few rows for Churn={label}: found {count}, "
+                    f"require at least {required_per_class}."
+                )
+    errors.extend(minimum_errors)
 
     return TrainingFrameReport(
         is_valid=not errors,
@@ -175,6 +225,8 @@ def validate_training_frame(df: pd.DataFrame, cfg: Any) -> TrainingFrameReport:
         errors=tuple(errors),
         missing_counts=missing_counts,
         duplicate_prediction_ids=duplicate_count,
+        data_errors=data_errors,
+        minimum_errors=tuple(minimum_errors),
     )
 
 
