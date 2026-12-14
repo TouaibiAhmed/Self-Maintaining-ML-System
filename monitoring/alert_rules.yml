@@ -42,8 +42,8 @@ groups:
         annotations:
           summary: Monitoring has not reported a recent successful run
           description: >-
-            Check that the host monitoring job is running, its database connection works,
-            and Prometheus can scrape host.docker.internal:8001.
+            Check that the monitor container is healthy, its database connection works,
+            and Prometheus can scrape the monitor service on the Compose network.
 
       - alert: DriftDetected
         expr: drift_detected == 1

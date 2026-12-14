@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import Connection, Engine
 
+from app.core.model_loader import ModelStore
 from app.db.models import MonitoringRun
 from app.db.queries import get_recent_window
 from app.monitoring.drift_report import (
@@ -40,6 +42,7 @@ from app.monitoring.drift_report import (
 )
 from app.monitoring.metrics import start_monitor_metrics_server, update_monitor_metrics
 from app.monitoring.performance import compute_window_performance
+from app.training.promote import active_champion_version
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +275,21 @@ def format_result(result: MonitorResult) -> str:
     return "\n".join(lines)
 
 
+def _active_model_predictor(artifacts_dir: Path, fallback_version: str) -> PredictProba:
+    """Score reference rows with the artifact named by the shared champion pointer."""
+    model: ModelStore | None = None
+
+    def predict_proba(features: pd.DataFrame) -> np.ndarray:
+        nonlocal model
+        version = active_champion_version(artifacts_dir, fallback_version)
+        model_dir = Path(artifacts_dir) / version
+        if model is None or model.model_dir.resolve() != model_dir.resolve():
+            model = ModelStore(model_dir)
+        return model.active_model.predict_proba(features[FEATURE_COLUMNS])[:, 1]
+
+    return predict_proba
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the drift and performance monitoring job.")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -285,16 +303,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from app.core.config import Settings
     from app.core.logging import configure_logging
-    from app.core.model_loader import ModelStore
     from app.db.session import create_db_engine
 
     settings = Settings()
     configure_logging(settings.log_level)
     config = MonitorConfig.from_settings(settings)
-    model = ModelStore(settings.model_dir)
-
-    def predict_proba(features: pd.DataFrame) -> np.ndarray:
-        return model.active_model.predict_proba(features[FEATURE_COLUMNS])[:, 1]
+    artifacts_dir = Path(os.getenv("ARTIFACTS_DIR", settings.model_dir.parent))
+    predict_proba = _active_model_predictor(artifacts_dir, settings.model_dir.name)
 
     engine = create_db_engine(settings)
     try:

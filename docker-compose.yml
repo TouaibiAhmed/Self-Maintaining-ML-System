@@ -1,11 +1,49 @@
+x-app-environment: &app-environment
+  POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+  DATABASE_HOST: postgres
+  DATABASE_PORT: "5432"
+  MODEL_DIR: /app/artifacts/last_known_good
+  ARTIFACTS_DIR: /app/artifacts
+  LAST_KNOWN_GOOD_DIR: /app/artifacts/last_known_good
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  MAX_BODY_BYTES: ${MAX_BODY_BYTES:-1048576}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+  DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5}
+  MLFLOW_TRACKING_URI: "${MLFLOW_DOCKER_TRACKING_URI:-http://mlflow:5000}"
+  MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-customer-churn}
+  GIT_COMMIT: ${GIT_COMMIT:-unknown}
+  MODEL_NAME: ${MODEL_NAME:-churn-model}
+  MODEL_ALIAS: ${MODEL_ALIAS:-champion}
+  MODEL_POLL_SECONDS: ${MODEL_POLL_SECONDS:-30}
+  PROMOTION_SMOKE_TEST_SECONDS: ${PROMOTION_SMOKE_TEST_SECONDS:-60}
+  MIN_LABELS: ${MIN_LABELS:-100}
+  MONITOR_WINDOW_SIZE: ${MONITOR_WINDOW_SIZE:-1000}
+  MONITOR_MIN_ROWS: ${MONITOR_MIN_ROWS:-800}
+  DRIFT_SHARE_THRESHOLD: ${DRIFT_SHARE_THRESHOLD:-0.05}
+  MONITOR_INTERVAL_SECONDS: ${MONITOR_INTERVAL_SECONDS:-300}
+  GATE_F1_MARGIN: ${GATE_F1_MARGIN:-0.01}
+  GATE_NONINFERIORITY_TOL: ${GATE_NONINFERIORITY_TOL:-0.005}
+  GATE_RECALL_FLOOR: ${GATE_RECALL_FLOOR:-0.60}
+  MIN_NEW_LABELS: ${MIN_NEW_LABELS:-200}
+  MIN_PER_CLASS: ${MIN_PER_CLASS:-30}
+  GATE_SEGMENT_MAX_DROP: ${GATE_SEGMENT_MAX_DROP:-0.05}
+  COOLDOWN_HOURS: ${COOLDOWN_HOURS:-24}
+  BOOTSTRAP_N: ${BOOTSTRAP_N:-1000}
+  RETRAIN_SEED: ${RETRAIN_SEED:-42}
+  TRAINING_TIMEOUT_SECONDS: ${TRAINING_TIMEOUT_SECONDS:-900}
+
 services:
   postgres:
     image: postgres:16
+    profiles: ["core", "full"]
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
     ports:
       - "127.0.0.1:5434:5432"
     volumes:
@@ -17,25 +55,113 @@ services:
       retries: 12
       start_period: 5s
 
+  migrate:
+    image: self-maintaining-ml-app:py311
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    profiles: ["core", "full"]
+    restart: "no"
+    environment: *app-environment
+    command: ["scripts/initialize_db.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  init-model:
+    image: self-maintaining-ml-app:py311
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    profiles: ["core", "full"]
+    restart: "no"
+    environment: *app-environment
+    volumes:
+      - model_artifacts:/app/artifacts
+      - ./data/raw:/app/data/raw:ro
+      - ./data/processed:/app/data/processed
+    command: ["scripts/train_initial_model.py"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+
+  api:
+    image: self-maintaining-ml-app:py311
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    profiles: ["core", "full"]
+    restart: unless-stopped
+    environment: *app-environment
+    volumes:
+      - model_artifacts:/app/artifacts
+    command:
+      ["-m", "uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      init-model:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  monitor:
+    image: self-maintaining-ml-app:py311
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    profiles: ["full"]
+    restart: unless-stopped
+    environment:
+      <<: *app-environment
+      HEALTHCHECK_URL: http://127.0.0.1:8001/metrics
+    volumes:
+      - model_artifacts:/app/artifacts
+    command: ["-m", "app.monitoring.run_monitor", "--loop"]
+    depends_on:
+      api:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      grafana:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8001:8001"
+
   alert-receiver:
     build:
       context: .
       dockerfile: services/alert_receiver/Dockerfile
+    profiles: ["full"]
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-mlops}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
-      POSTGRES_DB: ${POSTGRES_DB:-mlops}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
       AIRFLOW_DAG_RUN_URL: http://airflow-webserver:8080/api/v1/dags/retraining_dag/dagRuns
       AIRFLOW_API_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-airflow}
       AIRFLOW_API_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-change-me-local-only}
       AIRFLOW_DELIVERY_MAX_ATTEMPTS: ${AIRFLOW_DELIVERY_MAX_ATTEMPTS:-8}
       AIRFLOW_DELIVERY_BASE_DELAY_SECONDS: ${AIRFLOW_DELIVERY_BASE_DELAY_SECONDS:-5}
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
-      - "127.0.0.1:8002:8002"
+      - "127.0.0.1:9000:8002"
     healthcheck:
       test:
         [
@@ -51,6 +177,7 @@ services:
 
   alertmanager:
     image: prom/alertmanager:v0.28.1
+    profiles: ["full"]
     restart: unless-stopped
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
@@ -59,6 +186,8 @@ services:
       - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
     depends_on:
+      api:
+        condition: service_healthy
       alert-receiver:
         condition: service_healthy
     ports:
@@ -72,18 +201,19 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.5.0
+    profiles: ["full"]
     restart: unless-stopped
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --web.enable-lifecycle
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
       - prometheus_data:/prometheus
     depends_on:
+      api:
+        condition: service_healthy
       alertmanager:
         condition: service_healthy
     ports:
@@ -97,6 +227,7 @@ services:
 
   grafana:
     image: grafana/grafana:12.1.1
+    profiles: ["full"]
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
@@ -122,6 +253,7 @@ services:
     build:
       context: ./services/mlflow
       dockerfile: Dockerfile
+    profiles: ["core", "full"]
     restart: unless-stopped
     command:
       - mlflow
@@ -138,6 +270,9 @@ services:
     volumes:
       - mlflow_backend:/mlflow/backend
       - mlflow_artifacts:/mlflow/artifacts
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:5000:5000"
     healthcheck:
@@ -155,11 +290,12 @@ services:
 
   airflow-database-init:
     image: postgres:16
+    profiles: ["full"]
     restart: "no"
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-mlops}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
-      POSTGRES_DB: ${POSTGRES_DB:-mlops}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
     volumes:
       - ./services/airflow/create_airflow_database.sh:/scripts/create_airflow_database.sh:ro
     entrypoint: ["/bin/bash", "/scripts/create_airflow_database.sh"]
@@ -172,6 +308,7 @@ services:
       context: .
       dockerfile: services/airflow/Dockerfile
     image: self-maintaining-ml-airflow:2.10.5
+    profiles: ["full"]
     restart: "no"
     working_dir: /opt/project
     environment: &airflow-environment
@@ -180,18 +317,21 @@ services:
       AIRFLOW_FERNET_KEY: ${AIRFLOW_FERNET_KEY:-MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-change-me-local-only}
       AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=}
-      POSTGRES_USER: ${POSTGRES_USER:-mlops}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
-      POSTGRES_DB: ${POSTGRES_DB:-mlops}
-      MLFLOW_TRACKING_URI: http://mlflow:5000
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      MLFLOW_TRACKING_URI: "${MLFLOW_DOCKER_TRACKING_URI:-http://mlflow:5000}"
       MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-customer-churn}
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
       MODEL_NAME: ${MODEL_NAME:-churn-model}
       MODEL_ALIAS: ${MODEL_ALIAS:-champion}
-      MODEL_DIR: /opt/project/artifacts
+      ARTIFACTS_DIR: /opt/project/artifacts
+      MODEL_DIR: /opt/project/artifacts/last_known_good
       LAST_KNOWN_GOOD_DIR: /opt/project/artifacts/last_known_good
       LOG_LEVEL: INFO
       MAX_BODY_BYTES: "1048576"
@@ -213,13 +353,15 @@ services:
       - ./workflows/dags:/opt/airflow/dags:ro
       - ./app:/opt/project/app:ro
       - ./data:/opt/project/data
-      - ./artifacts:/opt/project/artifacts
+      - model_artifacts:/opt/project/artifacts
       - airflow_logs:/opt/airflow/logs
     command: ["/opt/airflow/scripts/init_airflow.sh"]
     depends_on:
       airflow-database-init:
         condition: service_completed_successfully
       postgres:
+        condition: service_healthy
+      monitor:
         condition: service_healthy
     mem_limit: 1g
 
@@ -228,6 +370,7 @@ services:
       context: .
       dockerfile: services/airflow/Dockerfile
     image: self-maintaining-ml-airflow:2.10.5
+    profiles: ["full"]
     restart: unless-stopped
     working_dir: /opt/project
     environment: *airflow-environment
@@ -237,6 +380,8 @@ services:
       airflow-init:
         condition: service_completed_successfully
       mlflow:
+        condition: service_healthy
+      monitor:
         condition: service_healthy
     ports:
       - "127.0.0.1:8080:8080"
@@ -259,6 +404,7 @@ services:
       context: .
       dockerfile: services/airflow/Dockerfile
     image: self-maintaining-ml-airflow:2.10.5
+    profiles: ["full"]
     restart: unless-stopped
     working_dir: /opt/project
     environment: *airflow-environment
@@ -269,11 +415,13 @@ services:
         condition: service_completed_successfully
       mlflow:
         condition: service_healthy
+      monitor:
+        condition: service_healthy
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\"",
+          "/opt/airflow/scripts/airflow_entrypoint.sh airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\"",
         ]
       interval: 30s
       timeout: 10s
@@ -283,6 +431,7 @@ services:
 
 volumes:
   pgdata:
+  model_artifacts:
   alertmanager_data:
   prometheus_data:
   grafana_data:

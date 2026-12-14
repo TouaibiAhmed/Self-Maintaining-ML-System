@@ -173,7 +173,7 @@ def update_monitor_metrics(result: Any) -> None:
 
 
 def start_monitor_metrics_server() -> None:
-    """Serve monitoring metrics for Docker Desktop's host-gateway scrape target."""
+    """Serve monitoring metrics for Prometheus on the Compose network."""
     start_http_server(port=MONITOR_METRICS_PORT, addr="0.0.0.0", registry=MONITOR_REGISTRY)
 
 

@@ -15,8 +15,8 @@ scrape_configs:
   - job_name: api
     static_configs:
       - targets:
-          - host.docker.internal:8000
+          - api:8000
   - job_name: monitor
     static_configs:
       - targets:
-          - host.docker.internal:8001
+          - monitor:8001

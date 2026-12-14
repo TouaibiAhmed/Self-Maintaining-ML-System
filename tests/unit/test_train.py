@@ -24,6 +24,15 @@ def _config(tmp_path: Path) -> TrainConfig:
     )
 
 
+def test_training_uses_build_commit_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    training_module = import_module("app.training.train")
+    monkeypatch.setenv("GIT_COMMIT", "container-build-commit")
+
+    assert training_module._git_commit() == "container-build-commit"
+
+
 def test_training_twice_with_same_seed_has_identical_metrics(tmp_path: Path) -> None:
     first = train(_config(tmp_path / "first"), log_to_mlflow=False)
     second = train(_config(tmp_path / "second"), log_to_mlflow=False)

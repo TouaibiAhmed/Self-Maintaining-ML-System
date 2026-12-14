@@ -88,6 +88,9 @@ def _sha256(path: Path) -> str:
 
 
 def _git_commit() -> str | None:
+    configured_commit = os.getenv("GIT_COMMIT", "").strip()
+    if configured_commit:
+        return configured_commit
     try:
         return subprocess.run(
             ["git", "rev-parse", "HEAD"],

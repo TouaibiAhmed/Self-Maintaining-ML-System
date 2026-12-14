@@ -44,80 +44,80 @@ The planned system separates:
 - traffic and delayed-label simulation;
 - Prometheus, Grafana, Alertmanager, MLflow, and Docker Compose integration.
 
-The API exposes Prometheus metrics at `http://127.0.0.1:8000/metrics`. The
-monitoring process publishes its own drift and labeled-performance metrics on
-`http://127.0.0.1:8001/metrics`; start its continuous job with
-`python -m app.monitoring.run_monitor --loop`. The Prometheus client dependency
-is pinned in `requirements.txt`.
+The API publishes Prometheus metrics at `http://127.0.0.1:8000/metrics`. The
+`full` Compose profile runs the monitoring job and publishes its
+drift/performance metrics at `http://127.0.0.1:8001/metrics`; Prometheus
+scrapes both services over the Compose network. The Prometheus client
+dependency is pinned in `requirements.txt`.
 
 **TODO:** add the finalized component diagram and service configuration.
 
 ## How to run
 
-The initial training command is:
+Copy the safe template, replace local-only passwords and keys, and ensure the
+ignored source dataset exists at
+`data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv`:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
-docker compose up --build -d mlflow
-python scripts\train_initial_model.py
-```
-
-Training validates the cleaned input schema, writes a 30% labeled production
-pool to `data/processed/production_pool.csv`, and creates versioned artifacts
-under `artifacts/`. It logs training provenance, metrics, the model, and
-`feature_schema.json` to MLflow, then registers the baseline. The `champion`
-registry alias is initialized only when it does not already exist. The
-remaining data is split into stratified
-train/validation/test sets using seed 42. The fixed reference training sample
-is written to `data/reference/reference.parquet` only when it does not already
-exist.
-
-Missing numeric values are retained during cleaning and handled by median
-imputation for model features. Missing categorical values are handled with
-most-frequent imputation. Categorical features are one-hot encoded with
-unknown-category handling. The logistic regression baseline uses
-`class_weight="balanced"` to account for churn class imbalance. The validation
-split selects a fixed probability threshold; the test split is evaluated once.
-
-### Local monitoring and alerting stack
-
-The API and monitoring process run on Windows during development. Start them
-so they listen on the host gateway address that Docker Desktop resolves as
-`host.docker.internal`:
-
-```powershell
-uvicorn app.api.main:app --host 0.0.0.0 --port 8000
-python -m app.monitoring.run_monitor --loop
-```
-
-The monitoring exporter listens on `0.0.0.0:8001`. These host listeners are
-needed for container scraping; restrict inbound access to ports 8000 and 8001
-with Windows Defender Firewall for your development network.
-
-Start the infrastructure from another PowerShell terminal. The Compose
-PostgreSQL port is localhost-only on port 5434; wait for its health check and
-apply migrations before starting the webhook receiver:
-
-```powershell
-docker compose up -d postgres
-$postgresId = docker compose ps -q postgres
-if (-not $postgresId) { throw "PostgreSQL container was not created." }
-while ((docker inspect --format '{{.State.Health.Status}}' $postgresId) -ne 'healthy') {
-    Start-Sleep -Seconds 2
-}
-docker compose up -d airflow-database-init
-python scripts\initialize_db.py
-docker compose up --build -d alert-receiver alertmanager prometheus grafana mlflow airflow-webserver airflow-scheduler
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\scripts\dev.ps1 up-core
 docker compose ps
 ```
 
-The `.env.example` contains placeholder values. Change `GRAFANA_ADMIN_PASSWORD`
-in your local `.env` before first use; do not commit `.env`. Prometheus scrapes
-the host API and monitor at 15-second intervals. The alert rules use the
-configured operational defaults of `MIN_LABELS=100` and an F1 alert floor of
-`0.60`; review `monitoring/alert_rules.yml` if the accepted policy changes.
-The floor is a monitoring alert threshold, not a model-promotion decision.
-`DriftDetected` starts an investigation and never deploys a model.
+The `core` profile starts PostgreSQL, applies migrations, waits for MLflow,
+initializes the baseline only if no champion alias exists, and starts the API
+after its dependencies are healthy. Raw data is mounted read-only for that
+one-shot initialization; the model artifacts are kept in a named volume.
+`.env` is used at runtime and is excluded from the Docker build context.
+
+Verify the API from PowerShell with `curl.exe`:
+
+```powershell
+curl.exe -i http://127.0.0.1:8000/health
+curl.exe -i http://127.0.0.1:8000/ready
+curl.exe -i http://127.0.0.1:8000/model-info
+curl.exe -i http://127.0.0.1:8000/metrics
+```
+
+Expect HTTP 200 from `/health` (`{"status":"ok"}`), `/ready`
+(`{"status":"ready"}`), and `/model-info` (the active model version and
+source). `/metrics` should include API request, latency, prediction, and
+`model_info` metrics. When running the full profile, monitoring metrics are
+available at `http://127.0.0.1:8001/metrics`.
+
+Use the full profile for Prometheus, Grafana, Alertmanager, the monitoring
+job, the alert receiver, and Airflow:
+
+```powershell
+.\scripts\dev.ps1 up-full
+docker compose ps
+```
+
+All published service ports bind to localhost. Open Grafana at
+`http://127.0.0.1:3000`, Prometheus at `http://127.0.0.1:9090`, Alertmanager
+at `http://127.0.0.1:9093`, MLflow at `http://127.0.0.1:5000`, and Airflow at
+`http://127.0.0.1:8080`. Use `.\scripts\dev.ps1 down` to stop services while
+retaining data. `.\scripts\dev.ps1 reset` removes Compose volumes, including
+the database, registry, and model artifacts; use it only when you intend to
+delete that persisted state.
+
+The script also provides `test`, `lint`, and `demo` commands. `demo` sends a
+small baseline traffic sample to the running API. The baseline uses median
+imputation for numeric features, most-frequent imputation and one-hot encoding
+for categorical features, and balanced logistic regression. Its validation
+split selects the fixed probability threshold; the test split is evaluated
+once.
+
+Prometheus scrapes the `api` and `monitor` Compose service names every 15
+seconds. The alert rules use `MIN_LABELS=100` and an F1 alert floor of `0.60`;
+this is an operational alert threshold, not a promotion decision.
+`DriftDetected` starts an investigation and does not deploy a model.
+
+The `.env.example` contains safe local placeholders. Set unique values for
+`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `AIRFLOW_ADMIN_PASSWORD`,
+`AIRFLOW_FERNET_KEY`, and `AIRFLOW_WEBSERVER_SECRET_KEY` before starting the
+full profile. These settings are passed at runtime; they are not copied into
+the application image.
 
 ### Manual retraining and promotion
 
@@ -128,7 +128,7 @@ prediction events have received ground-truth labels, run:
 python simulator\replay.py --scenario baseline --n-rows 1500 --rate 40 --seed 20261213
 python simulator\replay.py --scenario concept_drift --n-rows 1500 --rate 40 --seed 20261214
 python simulator\deliver_labels.py --min-age-minutes 0
-python -m app.training.run_retraining --trigger manual
+docker compose exec api python -m app.training.run_retraining --trigger manual
 ```
 
 The replay commands above demonstrate initial data generation; do not replay
@@ -157,16 +157,16 @@ evaluations, and decision are also recorded in PostgreSQL, and every
 retraining state transition is appended to the run's audit details. This
 manual workflow does not use Airflow.
 
-On promotion, `artifacts\champion.json` is atomically updated and the previous
-champion is preserved in `artifacts\last_known_good.json` and the configured
-`LAST_KNOWN_GOOD_DIR`. The API polls the MLflow `MODEL_ALIAS` every
+On promotion, the shared model-artifacts volume's champion pointer is atomically
+updated and the previous champion is preserved in its last-known-good artifact.
+The API polls the MLflow `MODEL_ALIAS` every
 `MODEL_POLL_SECONDS` and swaps a new model only after schema and prediction
 smoke tests pass. If MLflow is unavailable at startup, the API loads the
 persisted last-known-good artifact and reports `source="local_fallback"` from
 `/model-info`. To manually restore the previous champion, run:
 
 ```powershell
-python scripts\rollback.py --reason "Describe why the current champion is being rolled back"
+docker compose exec api python scripts/rollback.py --reason "Describe why the current champion is being rolled back"
 ```
 
 The API automatically rolls back a promoted model if readiness or prediction
@@ -178,7 +178,7 @@ Open these local-only URLs:
 - Prometheus: <http://127.0.0.1:9090>
 - Alertmanager: <http://127.0.0.1:9093>
 - MLflow: <http://127.0.0.1:5000>
-- Alert receiver health: <http://127.0.0.1:8002/health>
+- Alert receiver health: <http://127.0.0.1:9000/health>
 - API metrics: <http://127.0.0.1:8000/metrics>
 - Monitoring metrics: <http://127.0.0.1:8001/metrics>
 
