@@ -8,7 +8,7 @@ from uuid import UUID
 import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from sqlalchemy import Engine
+from sqlalchemy import Engine, delete
 
 from app.core.config import Settings
 from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, ModelStore
@@ -79,6 +79,9 @@ def _write_evaluation_rows(
 ) -> None:
     sample_count = int(result["sample_count"])
     with engine.begin() as connection:
+        connection.execute(
+            delete(ModelEvaluation.__table__).where(ModelEvaluation.run_id == run_id)
+        )
         for role, version in (
             ("champion", champion_version),
             ("candidate", candidate_version),

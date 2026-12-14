@@ -11,7 +11,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import AlertEvent, Base
-from services.alert_receiver.main import _database_url_from_environment, create_app
+from services.alert_receiver.main import (
+    AirflowDeliveryError,
+    _database_url_from_environment,
+    create_app,
+    deliver_pending_alerts,
+)
 
 
 @pytest.fixture
@@ -58,6 +63,7 @@ def test_repeated_alert_is_stored_once(alert_client) -> None:
         assert event.starts_at.replace(tzinfo=timezone.utc) == datetime(
             2026, 12, 13, 10, 0, tzinfo=timezone.utc
         )
+        assert event.delivery_status == "pending_delivery"
 
 
 def test_same_fingerprint_with_different_start_time_is_distinct(alert_client) -> None:
@@ -120,3 +126,72 @@ def test_storage_failure_rolls_back_and_returns_service_unavailable(alert_client
     assert response.status_code == 503
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(AlertEvent)) == 0
+
+
+def test_duplicate_alert_starts_only_one_airflow_run(alert_client) -> None:
+    _, factory = alert_client
+    airflow_run_ids: set[str] = set()
+    trigger_calls: list[str] = []
+
+    def trigger(event: AlertEvent) -> None:
+        trigger_calls.append(str(event.id))
+        airflow_run_ids.add(str(event.id))
+
+    with TestClient(
+        create_app(
+            factory,
+            airflow_trigger=trigger,
+            enable_airflow_delivery=True,
+            enable_delivery_worker=False,
+        )
+    ) as client:
+        first = client.post("/alerts", json=_alert_payload())
+        second = client.post("/alerts", json=_alert_payload())
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["inserted"] == 1
+    assert second.json()["inserted"] == 0
+    assert len(airflow_run_ids) == 1
+    assert len(trigger_calls) == 1
+    with factory() as session:
+        event = session.scalar(select(AlertEvent))
+        assert event.delivery_status == "delivered"
+        assert event.dag_run_id == str(event.id)
+
+
+def test_airflow_outage_keeps_event_pending_and_retry_delivers(alert_client) -> None:
+    _, factory = alert_client
+
+    def unavailable(_event: AlertEvent) -> None:
+        raise AirflowDeliveryError("Airflow unavailable")
+
+    with TestClient(
+        create_app(
+            factory,
+            airflow_trigger=unavailable,
+            enable_airflow_delivery=True,
+            enable_delivery_worker=False,
+        )
+    ) as client:
+        response = client.post("/alerts", json=_alert_payload())
+
+    assert response.status_code == 200
+    with factory() as session:
+        event = session.scalar(select(AlertEvent))
+        event_id = event.id
+        assert event.delivery_status == "pending_delivery"
+        assert event.delivery_attempts == 1
+        event.next_delivery_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        session.commit()
+
+    delivered_ids: list[str] = []
+
+    def available(event: AlertEvent) -> None:
+        delivered_ids.append(str(event.id))
+
+    assert deliver_pending_alerts(factory, trigger=available) == 1
+    assert delivered_ids == [str(event_id)]
+    with factory() as session:
+        event = session.get(AlertEvent, event_id)
+        assert event.delivery_status == "delivered"
+        assert event.delivery_attempts == 2

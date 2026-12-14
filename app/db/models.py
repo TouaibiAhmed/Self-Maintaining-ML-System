@@ -135,3 +135,18 @@ class AlertEvent(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"), nullable=False
     )
+    delivery_status: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="pending_delivery",
+        server_default="pending_delivery",
+    )
+    delivery_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    next_delivery_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_error: Mapped[str | None] = mapped_column(Text)
+    dag_run_id: Mapped[str | None] = mapped_column(Text)

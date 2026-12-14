@@ -129,7 +129,7 @@ def log_and_register_model(
 
     mlflow.set_tracking_uri(runtime_settings.mlflow_tracking_uri)
     mlflow.set_registry_uri(runtime_settings.mlflow_tracking_uri)
-    mlflow.set_experiment(runtime_settings.mlflow_experiment_name)
+    experiment = mlflow.set_experiment(runtime_settings.mlflow_experiment_name)
     tags = {
         "run_id": str(run_id),
         "trigger_source": trigger_source,
@@ -148,26 +148,63 @@ def log_and_register_model(
     )
     run_metrics = _flatten_metrics(metrics)
 
-    with mlflow.start_run(run_name=run_name) as active_run:
-        mlflow.set_tags(tags)
-        if logged_params:
-            mlflow.log_params(logged_params)
-        if run_metrics:
-            mlflow.log_metrics(run_metrics)
-        mlflow.log_dict(_jsonable(validation_report), "validation_report.json")
-        mlflow.log_artifact(str(schema_path), artifact_path="model_metadata")
-        mlflow.sklearn.log_model(
-            sk_model=model,
-            name="model",
-            serialization_format="cloudpickle",
+    client = _client(runtime_settings)
+    if candidate_version is not None:
+        escaped_run_id = str(run_id).replace("'", "''")
+        escaped_candidate_version = candidate_version.replace("'", "''")
+        filter_string = (
+            f"tags.run_id = '{escaped_run_id}' "
+            f"and tags.candidate_version = '{escaped_candidate_version}'"
         )
-        mlflow_run_id = active_run.info.run_id
+        existing_runs = client.search_runs(
+            experiment_ids=[experiment.experiment_id],
+            filter_string=filter_string,
+            max_results=10,
+        )
+        if existing_runs:
+            existing_run_id = existing_runs[0].info.run_id
+            versions = client.search_model_versions(f"name='{runtime_settings.model_name}'")
+            existing_version = next(
+                (item for item in versions if item.run_id == existing_run_id),
+                None,
+            )
+            if existing_version is not None:
+                version = str(existing_version.version)
+                for key, value in tags.items():
+                    client.set_model_version_tag(runtime_settings.model_name, version, key, value)
+                return ModelRegistration(
+                    run_id=existing_run_id,
+                    model_name=runtime_settings.model_name,
+                    model_version=version,
+                    tracking_uri=runtime_settings.mlflow_tracking_uri,
+                    model_alias=runtime_settings.model_alias,
+                )
+            mlflow_run_id = existing_run_id
+        else:
+            mlflow_run_id = ""
+    else:
+        mlflow_run_id = ""
+
+    if not mlflow_run_id:
+        with mlflow.start_run(run_name=run_name) as active_run:
+            mlflow.set_tags(tags)
+            if logged_params:
+                mlflow.log_params(logged_params)
+            if run_metrics:
+                mlflow.log_metrics(run_metrics)
+            mlflow.log_dict(_jsonable(validation_report), "validation_report.json")
+            mlflow.log_artifact(str(schema_path), artifact_path="model_metadata")
+            mlflow.sklearn.log_model(
+                sk_model=model,
+                name="model",
+                serialization_format="cloudpickle",
+            )
+            mlflow_run_id = active_run.info.run_id
 
     registered = mlflow.register_model(
         model_uri=f"runs:/{mlflow_run_id}/model",
         name=runtime_settings.model_name,
     )
-    client = _client(runtime_settings)
     version = str(registered.version)
     for key, value in tags.items():
         client.set_model_version_tag(runtime_settings.model_name, version, key, value)

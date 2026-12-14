@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from typing import Any
-from uuid import uuid4
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+from uuid import UUID, uuid4
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import URL, Engine, create_engine, select
@@ -20,6 +22,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.db.models import AlertEvent
 
 logger = logging.getLogger(__name__)
+DELIVERY_POLL_SECONDS = 2
+MAX_RETRY_DELAY_SECONDS = 300
+
+
+class AirflowDeliveryError(RuntimeError):
+    """Airflow rejected or could not receive a DAG-run delivery."""
 
 
 class AlertmanagerAlert(BaseModel):
@@ -78,10 +86,10 @@ def _insert_for_dialect(session: Session, values: dict[str, Any]):
     )
 
 
-def store_alerts(session_factory: sessionmaker, alerts: list[AlertmanagerAlert]) -> int:
+def store_alerts(session_factory: sessionmaker, alerts: list[AlertmanagerAlert]) -> list[UUID]:
     """Insert alert events once per (fingerprint, startsAt), atomically per webhook."""
     session: Session = session_factory()
-    inserted = 0
+    inserted_ids: list[UUID] = []
     received_at = datetime.now(timezone.utc)
     try:
         for alert in alerts:
@@ -99,15 +107,177 @@ def store_alerts(session_factory: sessionmaker, alerts: list[AlertmanagerAlert])
                     "payload": payload,
                 },
             ).returning(AlertEvent.id)
-            if session.execute(statement).scalar_one_or_none() is not None:
-                inserted += 1
+            inserted_id = session.execute(statement).scalar_one_or_none()
+            if inserted_id is not None:
+                inserted_ids.append(inserted_id)
         session.commit()
-        return inserted
+        return inserted_ids
     except Exception:
         session.rollback()
         raise
     finally:
         session.close()
+
+
+def trigger_airflow_dag(
+    alert_event: AlertEvent,
+    *,
+    client: httpx.Client | None = None,
+) -> None:
+    """Create one Airflow DAG run using the durable alert UUID as its run ID."""
+    url = os.getenv(
+        "AIRFLOW_DAG_RUN_URL",
+        "http://airflow-webserver:8080/api/v1/dags/retraining_dag/dagRuns",
+    )
+    username = os.getenv("AIRFLOW_API_USERNAME", "airflow")
+    password = os.getenv("AIRFLOW_API_PASSWORD", "change-me-local-only")
+    payload = {
+        "dag_run_id": str(alert_event.id),
+        "conf": {
+            "alert_id": str(alert_event.id),
+            "alertname": alert_event.alertname,
+            "alert_status": alert_event.status,
+            "alert": alert_event.payload,
+        },
+    }
+    own_client = client is None
+    request_client = client or httpx.Client(timeout=3.0)
+    try:
+        response = request_client.post(
+            url,
+            json=payload,
+            auth=(username, password),
+        )
+        if response.status_code == 409:
+            return
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise AirflowDeliveryError(
+            f"Airflow DAG-run request failed ({type(exc).__name__})."
+        ) from exc
+    finally:
+        if own_client:
+            request_client.close()
+
+
+def deliver_alert_event(
+    session_factory: sessionmaker,
+    event_id: UUID,
+    *,
+    trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
+    max_attempts: int | None = None,
+    base_delay_seconds: int | None = None,
+) -> bool:
+    """Attempt delivery once and persist bounded retry state for transient failures."""
+    attempts_limit = max_attempts or int(os.getenv("AIRFLOW_DELIVERY_MAX_ATTEMPTS", "8"))
+    base_delay = base_delay_seconds or int(
+        os.getenv("AIRFLOW_DELIVERY_BASE_DELAY_SECONDS", "5")
+    )
+    session: Session = session_factory()
+    try:
+        event = session.get(AlertEvent, event_id)
+        if event is None:
+            raise LookupError(f"Alert event does not exist: {event_id}")
+        if event.delivery_status == "delivered":
+            return True
+        if event.delivery_status == "delivery_failed":
+            return False
+        detached_event = event
+    finally:
+        session.close()
+
+    failure: AirflowDeliveryError | None = None
+    try:
+        trigger(detached_event)
+    except AirflowDeliveryError as exc:
+        failure = exc
+
+    session = session_factory()
+    try:
+        event = session.get(AlertEvent, event_id)
+        if event is None:
+            raise LookupError(f"Alert event disappeared during delivery: {event_id}")
+        event.delivery_attempts += 1
+        if failure is None:
+            event.delivery_status = "delivered"
+            event.delivery_error = None
+            event.next_delivery_at = None
+            event.dag_run_id = str(event.id)
+        else:
+            event.delivery_error = str(failure)[:1000]
+            if event.delivery_attempts >= attempts_limit:
+                event.delivery_status = "delivery_failed"
+                event.next_delivery_at = None
+            else:
+                event.delivery_status = "pending_delivery"
+                delay = min(
+                    base_delay * 2 ** (event.delivery_attempts - 1),
+                    MAX_RETRY_DELAY_SECONDS,
+                )
+                event.next_delivery_at = datetime.now(timezone.utc) + timedelta(
+                    seconds=delay
+                )
+        session.commit()
+        if failure is not None:
+            logger.warning(
+                "airflow_alert_delivery_failed",
+                extra={
+                    "alert_event_id": str(event_id),
+                    "delivery_attempt": event.delivery_attempts,
+                    "delivery_status": event.delivery_status,
+                    "error": str(failure),
+                },
+            )
+        return failure is None
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def deliver_pending_alerts(
+    session_factory: sessionmaker,
+    *,
+    trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
+) -> int:
+    """Deliver due events in bounded batches; database failures remain visible."""
+    session: Session = session_factory()
+    try:
+        now = datetime.now(timezone.utc)
+        event_ids = session.scalars(
+            select(AlertEvent.id)
+            .where(
+                AlertEvent.delivery_status == "pending_delivery",
+                (AlertEvent.next_delivery_at.is_(None))
+                | (AlertEvent.next_delivery_at <= now),
+            )
+            .order_by(AlertEvent.received_at)
+            .limit(50)
+        ).all()
+    finally:
+        session.close()
+    delivered = 0
+    for event_id in event_ids:
+        if deliver_alert_event(session_factory, event_id, trigger=trigger):
+            delivered += 1
+    return delivered
+
+
+async def _delivery_retry_loop(
+    session_factory: sessionmaker,
+    trigger: Callable[[AlertEvent], None],
+) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(
+                deliver_pending_alerts,
+                session_factory,
+                trigger=trigger,
+            )
+        except SQLAlchemyError:
+            logger.exception("airflow_alert_delivery_retry_failed")
+        await asyncio.sleep(DELIVERY_POLL_SECONDS)
 
 
 def _database_url_from_environment() -> str | URL:
@@ -129,13 +299,30 @@ def _database_url_from_environment() -> str | URL:
     )
 
 
-def create_app(session_factory: sessionmaker | None = None) -> FastAPI:
+def create_app(
+    session_factory: sessionmaker | None = None,
+    *,
+    airflow_trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
+    enable_airflow_delivery: bool | None = None,
+    enable_delivery_worker: bool | None = None,
+) -> FastAPI:
     """Create the receiver app; tests can inject an isolated SQLAlchemy session factory."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.engine = None
         application.state.session_factory = session_factory
+        delivery_enabled = (
+            session_factory is None
+            if enable_airflow_delivery is None
+            else enable_airflow_delivery
+        )
+        worker_enabled = (
+            session_factory is None
+            if enable_delivery_worker is None
+            else enable_delivery_worker
+        )
+        application.state.airflow_delivery_enabled = delivery_enabled
         if session_factory is None:
             engine: Engine = create_engine(
                 _database_url_from_environment(),
@@ -148,9 +335,21 @@ def create_app(session_factory: sessionmaker | None = None) -> FastAPI:
                 autoflush=False,
                 expire_on_commit=False,
             )
+        retry_task = None
+        if worker_enabled:
+            retry_task = asyncio.create_task(
+                _delivery_retry_loop(application.state.session_factory, airflow_trigger),
+                name="airflow-alert-delivery-retry",
+            )
         try:
             yield
         finally:
+            if retry_task is not None:
+                retry_task.cancel()
+                try:
+                    await retry_task
+                except asyncio.CancelledError:
+                    pass
             if application.state.engine is not None:
                 application.state.engine.dispose()
 
@@ -180,7 +379,7 @@ def create_app(session_factory: sessionmaker | None = None) -> FastAPI:
         if factory is None:
             raise HTTPException(status_code=503, detail="Database is not configured")
         try:
-            inserted = store_alerts(factory, webhook.alerts)
+            inserted_ids = store_alerts(factory, webhook.alerts)
         except SQLAlchemyError as exc:
             logger.error(
                 "alert_storage_failed",
@@ -194,6 +393,10 @@ def create_app(session_factory: sessionmaker | None = None) -> FastAPI:
             )
             raise HTTPException(status_code=500, detail="Alert storage is misconfigured") from None
 
+        if getattr(application.state, "airflow_delivery_enabled", False):
+            for event_id in inserted_ids:
+                deliver_alert_event(factory, event_id, trigger=airflow_trigger)
+        inserted = len(inserted_ids)
         duplicates = len(webhook.alerts) - inserted
         logger.info(
             "alertmanager_webhook_received",

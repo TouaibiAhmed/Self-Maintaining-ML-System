@@ -45,6 +45,46 @@ as `ROLLBACK`. Operators can trigger the same rollback with
 by the pinned MLflow version, so a separate database pointer table is not
 needed.
 
+## Airflow orchestration and trigger policy
+
+The Airflow 2.10.5 image uses `LocalExecutor` and PostgreSQL database `airflow`
+for its metadata. Its DAG directory, application package, training data, and
+versioned artifacts are mounted into both the webserver and scheduler. The DAG
+has one active run at a time, disables catchup, and applies task timeouts. Its
+ordered stages are trigger/cooldown check, labeled-data fetch and validation,
+snapshot creation, candidate training and paired evaluation, quality gates,
+registration, promotion, serving smoke test, and final result recording.
+
+The alert event UUID is also used as the Airflow DAG-run ID. Scheduled runs use
+a stable UUID derived from the scheduled Airflow run ID. Stage outputs and
+decisions are persisted under `retraining_runs.details`; XCom contains only
+small reports, artifact paths, and IDs. Candidate directory names are
+deterministic per run, MLflow registration is reused on retry, evaluation rows
+are replaced idempotently, and promotion remains idempotent by `run_id`.
+
+Only network and database-connection failures are retried. Invalid data fails
+without retries, and quality-gate rejection is recorded as a terminal decision;
+neither path promotes the candidate. A task failure callback records the
+failure and rolls back only if a promotion had already completed.
+
+Trigger policy is intentionally conservative:
+
+- `DriftDetected` records the alert and labeled-data evidence in
+  `retraining_runs`, logs an investigation warning, and does not start training.
+- A firing `PerformanceDegradation` alert can start retraining only when at
+  least `MIN_LABELS` total labeled rows and `MIN_NEW_LABELS` new labeled rows
+  are available.
+- A scheduled fallback run (configured with `RETRAIN_SCHEDULE_CRON`) may start
+  only when at least `MIN_NEW_LABELS` new labels are available.
+- Cooldown applies to all training-capable triggers. Passing a trigger policy
+  only permits evaluation; every promotion quality gate must still pass.
+
+The alert receiver commits the event before contacting Airflow. Failed
+deliveries remain `pending_delivery` and are retried with exponential backoff;
+after `AIRFLOW_DELIVERY_MAX_ATTEMPTS` they become `delivery_failed` for
+operator review. The event UUID is reused for every attempt, so Airflow's
+duplicate-run response is treated as successful delivery.
+
 ## Delayed labels
 
 ### Matching contract

@@ -53,10 +53,12 @@ _ALLOWED_TRANSITIONS = {
     RetrainingState.REGISTERED_CANDIDATE: {
         RetrainingState.REJECTED_ARTIFACT,
         RetrainingState.PROMOTION,
+        RetrainingState.FAILED_TRAINING,
     },
     RetrainingState.PROMOTION: {
         RetrainingState.SERVING_SMOKE_TEST,
         RetrainingState.ROLLBACK,
+        RetrainingState.FAILED_TRAINING,
     },
     RetrainingState.SERVING_SMOKE_TEST: {
         RetrainingState.SUCCEEDED,

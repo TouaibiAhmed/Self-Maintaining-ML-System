@@ -469,6 +469,17 @@ def promote(
                         "This run_id already has a decision for a different candidate."
                     )
                 active = _read_pointer(pointer_path)
+                if existing["decision"] == "promoted":
+                    if active is None or active["version"] != candidate_version:
+                        raise RuntimeError(
+                            "Promotion record and local champion pointer disagree."
+                        )
+                    if registration is None:
+                        raise ValueError(
+                            "A registered MLflow model version is required to reconcile promotion."
+                        )
+                    set_decision_tag(registration, "SUCCEEDED")
+                    set_champion_alias(registration)
                 return {
                     "decision": existing["decision"],
                     "promoted": existing["decision"] == "promoted",
@@ -488,6 +499,22 @@ def promote(
                 current = _read_pointer(pointer_path)
                 if current is None:
                     current = _pointer_for_version(champion_version, root, promotion_time)
+                if current["version"] != champion_version:
+                    orphaned_previous = _read_pointer(last_known_good_path)
+                    if (
+                        current["version"] == candidate_version
+                        and orphaned_previous is not None
+                        and orphaned_previous["version"] == champion_version
+                        and last_good_dir.is_dir()
+                    ):
+                        _atomic_write(
+                            pointer_path,
+                            (
+                                json.dumps(orphaned_previous, indent=2, sort_keys=True)
+                                + "\n"
+                            ).encode("utf-8"),
+                        )
+                        current = orphaned_previous
                 if current["version"] != champion_version:
                     raise RuntimeError(
                         "Champion pointer changed during evaluation; refusing promotion."

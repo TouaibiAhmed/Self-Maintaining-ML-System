@@ -105,8 +105,9 @@ if (-not $postgresId) { throw "PostgreSQL container was not created." }
 while ((docker inspect --format '{{.State.Health.Status}}' $postgresId) -ne 'healthy') {
     Start-Sleep -Seconds 2
 }
+docker compose up -d airflow-database-init
 python scripts\initialize_db.py
-docker compose up --build -d alert-receiver alertmanager prometheus grafana mlflow
+docker compose up --build -d alert-receiver alertmanager prometheus grafana mlflow airflow-webserver airflow-scheduler
 docker compose ps
 ```
 
@@ -186,11 +187,51 @@ Docker volumes. Set `MLFLOW_INTEGRATION_URI=http://127.0.0.1:5000` before
 running `pytest tests\integration\test_mlflow_service.py` to exercise registry
 registration and alias behavior against the running service.
 
+### Airflow retraining orchestration
+
+Airflow uses the pinned official `apache/airflow:2.10.5-python3.11` base image,
+`LocalExecutor`, and a separate `airflow` database in the existing PostgreSQL
+container. The `airflow-database-init` service creates that database even when
+the PostgreSQL volume already exists. The webserver, scheduler, and one-time
+database initializer share a pinned project image; the application package,
+DAGs, data, and artifacts are mounted into the worker environment. The
+webserver and scheduler have container memory limits.
+
+Set `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_FERNET_KEY`, and
+`AIRFLOW_WEBSERVER_SECRET_KEY` to local-only values in `.env` before startup.
+The Airflow UI is <http://127.0.0.1:8080>; login uses the configured admin
+username and password. The receiver triggers the internal Airflow REST API,
+using each persisted alert event UUID as the DAG run ID. If Airflow is down,
+the event remains in `pending_delivery` and the receiver retries with
+exponential backoff up to `AIRFLOW_DELIVERY_MAX_ATTEMPTS`.
+
+The DAG is scheduled by `RETRAIN_SCHEDULE_CRON` with catchup disabled and
+`max_active_runs=1`. `DriftDetected` records warning/evidence only; it never
+starts training. Only a firing `PerformanceDegradation` alert with at least
+`MIN_LABELS` labeled rows and `MIN_NEW_LABELS` new rows, or a scheduled run
+with enough new labels, may start retraining. Cooldown and all model-quality
+gates still apply. Validation failures do not retry, while transient network
+and database connection failures do. Candidate registration and promotion
+are idempotent by the persisted run ID.
+
+To start just the orchestration services after PostgreSQL and migrations are
+ready:
+
+```powershell
+docker compose up --build -d airflow-webserver airflow-scheduler alert-receiver
+```
+
+In Airflow, open the `retraining_dag` DAG to inspect scheduled and
+alert-triggered runs. A completed or skipped trigger decision is recorded in
+`retraining_runs`; the Airflow XCom values are limited to small paths,
+identifiers, and reports.
+
 The provisioned Grafana dashboard is named **Self-Maintaining ML System**.
 The F1 panel displays `Unknown` in neutral gray when labeled performance is
 unavailable; measured F1 below the alert floor is colored red. Alertmanager
-webhooks are deduplicated and stored in `alert_events`; they do not trigger
-Airflow or retraining in this milestone.
+webhooks are deduplicated and stored in `alert_events`, then delivered to
+Airflow using the alert event UUID as the DAG run ID. If Airflow is unavailable,
+delivery remains pending and is retried with bounded exponential backoff.
 
 Stop the Compose services with `docker compose down`; named volumes retain
 PostgreSQL, Prometheus, Grafana, and Alertmanager data. To remove the persisted

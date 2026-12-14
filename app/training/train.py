@@ -263,6 +263,7 @@ def train_candidate(
     artifacts_dir: Path = DEFAULT_ARTIFACTS_PATH,
     dataset_hash: str | None = None,
     timeout_seconds: int = DEFAULT_CANDIDATE_TIMEOUT_SECONDS,
+    candidate_version: str | None = None,
 ) -> dict[str, Any]:
     """Train a candidate on base plus new data with a hard process timeout.
 
@@ -280,18 +281,42 @@ def train_candidate(
     snapshot = _candidate_training_frame(snapshot_train_df)
     base = _candidate_training_frame(base_train_df)
 
-    root = Path(artifacts_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    version = f"{timestamp}-{uuid.uuid4().hex[:8]}"
-    final_dir = root / version
-    staging_dir = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=root))
     if dataset_hash is None:
         digest = hashlib.sha256()
         for frame in (base, snapshot):
             payload = frame.to_parquet(index=False, engine="pyarrow")
             digest.update(payload)
         dataset_hash = digest.hexdigest()
+
+    root = Path(artifacts_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    version = candidate_version or f"{timestamp}-{uuid.uuid4().hex[:8]}"
+    if Path(version).name != version or version in {".", ".."}:
+        raise ValueError("candidate_version must be a single safe directory name.")
+    final_dir = root / version
+    if final_dir.is_dir():
+        metadata_path = final_dir / "run_metadata.json"
+        required_files = (
+            final_dir / "model.joblib",
+            final_dir / "metrics.json",
+            final_dir / "feature_schema.json",
+            metadata_path,
+        )
+        if not all(path.is_file() for path in required_files):
+            raise FileExistsError(f"Existing candidate artifact is incomplete: {final_dir}")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if metadata.get("seed") != seed or metadata.get("dataset_sha256") != dataset_hash:
+            raise FileExistsError(
+                f"Existing candidate artifact does not match this run: {final_dir}"
+            )
+        return {
+            "candidate_version": version,
+            "artifact_path": final_dir,
+            "metrics": json.loads((final_dir / "metrics.json").read_text(encoding="utf-8")),
+            "metadata": metadata,
+        }
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=root))
 
     try:
         with tempfile.TemporaryDirectory(prefix="ml-candidate-") as input_dir:

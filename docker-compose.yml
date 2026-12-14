@@ -26,6 +26,11 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-mlops}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
       POSTGRES_DB: ${POSTGRES_DB:-mlops}
+      AIRFLOW_DAG_RUN_URL: http://airflow-webserver:8080/api/v1/dags/retraining_dag/dagRuns
+      AIRFLOW_API_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-airflow}
+      AIRFLOW_API_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-change-me-local-only}
+      AIRFLOW_DELIVERY_MAX_ATTEMPTS: ${AIRFLOW_DELIVERY_MAX_ATTEMPTS:-8}
+      AIRFLOW_DELIVERY_BASE_DELAY_SECONDS: ${AIRFLOW_DELIVERY_BASE_DELAY_SECONDS:-5}
     depends_on:
       postgres:
         condition: service_healthy
@@ -148,6 +153,134 @@ services:
       retries: 10
       start_period: 30s
 
+  airflow-database-init:
+    image: postgres:16
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mlops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-mlops}
+    volumes:
+      - ./services/airflow/create_airflow_database.sh:/scripts/create_airflow_database.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/create_airflow_database.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-init:
+    build:
+      context: .
+      dockerfile: services/airflow/Dockerfile
+    image: self-maintaining-ml-airflow:2.10.5
+    restart: "no"
+    working_dir: /opt/project
+    environment: &airflow-environment
+      AIRFLOW_ADMIN_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-airflow}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-change-me-local-only}
+      AIRFLOW_FERNET_KEY: ${AIRFLOW_FERNET_KEY:-MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-change-me-local-only}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=}
+      POSTGRES_USER: ${POSTGRES_USER:-mlops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-mlops}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-customer-churn}
+      MODEL_NAME: ${MODEL_NAME:-churn-model}
+      MODEL_ALIAS: ${MODEL_ALIAS:-champion}
+      MODEL_DIR: /opt/project/artifacts
+      LAST_KNOWN_GOOD_DIR: /opt/project/artifacts/last_known_good
+      LOG_LEVEL: INFO
+      MAX_BODY_BYTES: "1048576"
+      RETRAIN_SCHEDULE_CRON: ${RETRAIN_SCHEDULE_CRON:-0 2 * * *}
+      COOLDOWN_HOURS: ${COOLDOWN_HOURS:-24}
+      MIN_LABELS: ${MIN_LABELS:-100}
+      MIN_NEW_LABELS: ${MIN_NEW_LABELS:-200}
+      MIN_PER_CLASS: ${MIN_PER_CLASS:-30}
+      GATE_F1_MARGIN: ${GATE_F1_MARGIN:-0.01}
+      GATE_NONINFERIORITY_TOL: ${GATE_NONINFERIORITY_TOL:-0.005}
+      GATE_RECALL_FLOOR: ${GATE_RECALL_FLOOR:-0.60}
+      GATE_SEGMENT_MAX_DROP: ${GATE_SEGMENT_MAX_DROP:-0.05}
+      BOOTSTRAP_N: ${BOOTSTRAP_N:-1000}
+      RETRAIN_SEED: ${RETRAIN_SEED:-42}
+      TRAINING_TIMEOUT_SECONDS: ${TRAINING_TIMEOUT_SECONDS:-900}
+      AIRFLOW_DELIVERY_MAX_ATTEMPTS: ${AIRFLOW_DELIVERY_MAX_ATTEMPTS:-8}
+      AIRFLOW_DELIVERY_BASE_DELAY_SECONDS: ${AIRFLOW_DELIVERY_BASE_DELAY_SECONDS:-5}
+    volumes: &airflow-volumes
+      - ./workflows/dags:/opt/airflow/dags:ro
+      - ./app:/opt/project/app:ro
+      - ./data:/opt/project/data
+      - ./artifacts:/opt/project/artifacts
+      - airflow_logs:/opt/airflow/logs
+    command: ["/opt/airflow/scripts/init_airflow.sh"]
+    depends_on:
+      airflow-database-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    mem_limit: 1g
+
+  airflow-webserver:
+    build:
+      context: .
+      dockerfile: services/airflow/Dockerfile
+    image: self-maintaining-ml-airflow:2.10.5
+    restart: unless-stopped
+    working_dir: /opt/project
+    environment: *airflow-environment
+    volumes: *airflow-volumes
+    command: ["webserver"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; response = urlopen('http://127.0.0.1:8080/health', timeout=3); response.close()",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    mem_limit: 1536m
+
+  airflow-scheduler:
+    build:
+      context: .
+      dockerfile: services/airflow/Dockerfile
+    image: self-maintaining-ml-airflow:2.10.5
+    restart: unless-stopped
+    working_dir: /opt/project
+    environment: *airflow-environment
+    volumes: *airflow-volumes
+    command: ["scheduler"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\"",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    mem_limit: 2g
+
 volumes:
   pgdata:
   alertmanager_data:
@@ -155,3 +288,4 @@ volumes:
   grafana_data:
   mlflow_backend:
   mlflow_artifacts:
+  airflow_logs:
