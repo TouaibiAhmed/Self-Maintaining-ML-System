@@ -148,16 +148,28 @@ Promotion requires every policy gate to pass, including the paired 95%
 bootstrap interval and Contract-segment F1 checks. Every trained candidate is
 registered in MLflow and tagged with its final decision; rejected candidates
 remain in the registry without changing the `champion` alias. Successful
-promotion updates that alias only after the serving smoke test. The run,
+promotion updates that alias after the quality gates pass. The API then
+validates the new artifact before swapping it in and monitors it during the
+`PROMOTION_SMOKE_TEST_SECONDS` probation window; failed checks restore the
+previous alias and artifact. The run,
 evaluations, and decision are also recorded in PostgreSQL, and every
 retraining state transition is appended to the run's audit details. This
 manual workflow does not use Airflow.
 
 On promotion, `artifacts\champion.json` is atomically updated and the previous
-champion is preserved in `artifacts\last_known_good.json`. The API does not
-hot-swap models from the registry alias: set `MODEL_DIR` to the promoted
-artifact and restart the API to serve it. Keep older versioned artifacts for
-rollback.
+champion is preserved in `artifacts\last_known_good.json` and the configured
+`LAST_KNOWN_GOOD_DIR`. The API polls the MLflow `MODEL_ALIAS` every
+`MODEL_POLL_SECONDS` and swaps a new model only after schema and prediction
+smoke tests pass. If MLflow is unavailable at startup, the API loads the
+persisted last-known-good artifact and reports `source="local_fallback"` from
+`/model-info`. To manually restore the previous champion, run:
+
+```powershell
+python scripts\rollback.py --reason "Describe why the current champion is being rolled back"
+```
+
+The API automatically rolls back a promoted model if readiness or prediction
+smoke checks fail during `PROMOTION_SMOKE_TEST_SECONDS`.
 
 Open these local-only URLs:
 

@@ -52,6 +52,11 @@ prediction_log_failures_total = Counter(
     "Total prediction event persistence failures",
     registry=API_REGISTRY,
 )
+model_refresh_failures_total = Counter(
+    "model_refresh_failures_total",
+    "Total failures while loading or validating an approved model from MLflow",
+    registry=API_REGISTRY,
+)
 model_info = Gauge(
     "model_info",
     "Active model version; the active version has value 1",
@@ -188,6 +193,7 @@ __all__ = [
     "labeled_sample_count",
     "last_monitor_success_timestamp_seconds",
     "model_info",
+    "model_refresh_failures_total",
     "monitor_runs_total",
     "monitor_sample_count",
     "prediction_log_failures_total",

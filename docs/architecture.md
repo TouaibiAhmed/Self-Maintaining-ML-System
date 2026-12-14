@@ -14,13 +14,36 @@ so a failed insert cannot leave partial data.
 
 Database logging is deliberately non-blocking for prediction traffic. If the
 insert fails, the API still returns the prediction with HTTP 200, logs the
-failure with the request ID, and increments the in-process
-`prediction_log_error_count` counter. This counter will be exported to
-Prometheus in a later milestone.
+failure with the request ID, and increments the Prometheus
+`prediction_log_failures_total` counter.
 
 `/ready` returns HTTP 503 unless both the model is loaded and `SELECT 1` succeeds
 against the configured database engine. `/health` remains a process liveness
 check and does not depend on either dependency.
+
+## Registry refresh, fallback, and rollback
+
+The MLflow `MODEL_ALIAS` identifies the approved serving version. Registry
+registration by itself never changes the alias or the API's active model.
+Promotion updates the alias only after every quality gate passes and copies the
+previous model artifact to `LAST_KNOWN_GOOD_DIR`.
+
+At startup the API tries the aliased registry version. If MLflow is unavailable
+or the version fails validation, it loads the persisted last-known-good local
+artifact and reports `source="local_fallback"` from `/model-info`. The API
+checks the alias every `MODEL_POLL_SECONDS`; a changed version is downloaded
+to a temporary location, checked against the exact feature schema, and smoke
+tested before a single locked reference swap. Refresh failures leave the
+currently serving model untouched and increment
+`model_refresh_failures_total`.
+
+After observing a new promotion, the API checks database readiness and model
+predictions during `PROMOTION_SMOKE_TEST_SECONDS`. A failure in that probation
+window restores the previous alias and artifact and marks the promotion event
+as `ROLLBACK`. Operators can trigger the same rollback with
+`python scripts/rollback.py --reason "..."`. MLflow model aliases are supported
+by the pinned MLflow version, so a separate database pointer table is not
+needed.
 
 ## Delayed labels
 

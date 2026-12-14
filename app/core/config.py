@@ -20,6 +20,16 @@ class Settings(BaseSettings):
     )
 
     model_dir: Path = Field(..., description="Path to the active model artifact directory")
+    last_known_good_dir: Path = Field(
+        default=Path("artifacts/last_known_good"),
+        description="Local model artifact used when MLflow is unavailable",
+    )
+    model_poll_seconds: PositiveInt = Field(
+        default=30, description="Seconds between checks for a new approved MLflow model"
+    )
+    promotion_smoke_test_seconds: PositiveInt = Field(
+        default=60, description="Post-promotion serving probation window"
+    )
     log_level: LogLevel
     max_body_bytes: PositiveInt
     database_url: str

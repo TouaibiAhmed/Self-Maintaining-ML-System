@@ -501,6 +501,7 @@ def train(
             trigger_source=trigger_source,
             decision="SUCCEEDED",
             run_name=f"baseline-{version}",
+            candidate_version=version,
             settings=MlflowTrackingSettings(),
         )
 

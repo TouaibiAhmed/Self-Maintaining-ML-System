@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -15,12 +18,25 @@ from typing import Any, Mapping, Sequence
 from sqlalchemy import Engine, select, text
 
 from app.core.config import Settings
+from app.core.model_loader import ModelStore, copy_model_artifact
 from app.db.models import PromotionEvent
 from app.db.session import create_db_engine
 from app.training.data_validation import TrainingFrameReport
+from app.training.mlflow_tracking import (
+    MlflowTrackingSettings,
+    ModelRegistration,
+    find_registry_version_for_candidate,
+    get_champion_alias_version,
+    restore_champion_alias,
+    set_champion_alias,
+    set_champion_alias_version,
+    set_decision_tag,
+)
 
 DEFAULT_ARTIFACTS_DIR = Path("artifacts")
+DEFAULT_LAST_KNOWN_GOOD_DIR = DEFAULT_ARTIFACTS_DIR / "last_known_good"
 _PROMOTION_LOCK_ID = 739104226
+logger = logging.getLogger(__name__)
 _REQUIRED_LIBRARY_VERSIONS = ("numpy", "pandas", "scikit-learn", "joblib")
 _SMOKE_FEATURES = {
     "gender": "Female",
@@ -416,11 +432,14 @@ def promote(
     gates: Sequence[GateResult],
     *,
     artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
+    last_known_good_dir: Path = DEFAULT_LAST_KNOWN_GOOD_DIR,
+    registration: ModelRegistration | None = None,
     engine: Engine | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Record the decision and atomically update pointers when every gate passes."""
+    """Promote a fully gated candidate and assign the MLflow champion alias."""
     root = Path(artifacts_dir)
+    last_good_dir = Path(last_known_good_dir)
     root.mkdir(parents=True, exist_ok=True)
     pointer_path = root / "champion.json"
     last_known_good_path = root / "last_known_good.json"
@@ -430,6 +449,11 @@ def promote(
     db_engine = engine or create_db_engine(Settings())
     owns_engine = engine is None
     backups: dict[Path, bytes | None] = {}
+    alias_update_attempted = False
+    previous_alias_version: str | None = None
+    lkg_backup_root: Path | None = None
+    had_lkg_artifact = last_good_dir.is_dir()
+    event_written = False
     try:
         with db_engine.begin() as connection:
             connection.execute(
@@ -454,6 +478,10 @@ def promote(
                 }
 
             if decision == "promoted":
+                if registration is None:
+                    raise ValueError(
+                        "A registered MLflow model version is required for promotion."
+                    )
                 candidate_dir = root / candidate_version
                 if not candidate_dir.is_dir():
                     raise FileNotFoundError(f"Candidate artifact is missing: {candidate_dir}")
@@ -465,6 +493,13 @@ def promote(
                         "Champion pointer changed during evaluation; refusing promotion."
                     )
 
+                tracking_settings = _tracking_settings(registration)
+                previous_alias_version = get_champion_alias_version(tracking_settings)
+                previous = {
+                    **current,
+                    "model_name": registration.model_name,
+                    "registry_version": previous_alias_version,
+                }
                 backups = {
                     pointer_path: pointer_path.read_bytes() if pointer_path.exists() else None,
                     last_known_good_path: (
@@ -473,13 +508,25 @@ def promote(
                         else None
                     ),
                 }
+                if had_lkg_artifact:
+                    last_good_dir.parent.mkdir(parents=True, exist_ok=True)
+                    lkg_backup_root = Path(
+                        tempfile.mkdtemp(
+                            prefix=f".{last_good_dir.name}.backup.",
+                            dir=last_good_dir.parent,
+                        )
+                    )
+                    shutil.copytree(last_good_dir, lkg_backup_root / "artifact")
+                copy_model_artifact(root / champion_version, last_good_dir)
                 _atomic_write(
                     last_known_good_path,
-                    (json.dumps(current, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                    (json.dumps(previous, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 )
                 new_pointer = {
                     "version": candidate_version,
                     "promoted_at": promotion_time.isoformat(),
+                    "model_name": registration.model_name,
+                    "registry_version": registration.model_version,
                 }
                 _atomic_write(
                     pointer_path,
@@ -496,11 +543,48 @@ def promote(
                     created_at=promotion_time,
                 )
             )
+            event_written = True
+        if decision == "promoted":
+            set_decision_tag(registration, "SUCCEEDED")
+            alias_update_attempted = True
+            set_champion_alias(registration)
     except Exception:
         if backups:
-            _restore_files(backups)
+            try:
+                _restore_files(backups)
+            except Exception:
+                logger.exception(
+                    "Could not restore local champion pointers after promotion failure."
+                )
+        if had_lkg_artifact and lkg_backup_root is not None:
+            try:
+                copy_model_artifact(lkg_backup_root / "artifact", last_good_dir)
+            except Exception:
+                logger.exception("Could not restore the previous last-known-good artifact.")
+        elif not had_lkg_artifact and last_good_dir.exists():
+            try:
+                shutil.rmtree(last_good_dir)
+            except Exception:
+                logger.exception("Could not remove the incomplete last-known-good artifact.")
+        if alias_update_attempted and registration is not None:
+            try:
+                restore_champion_alias(registration, previous_alias_version)
+            except Exception:
+                logger.exception("Could not restore the MLflow alias after promotion failure.")
+        if event_written:
+            try:
+                with db_engine.begin() as connection:
+                    connection.execute(
+                        PromotionEvent.__table__.delete().where(
+                            PromotionEvent.run_id == run_id
+                        )
+                    )
+            except Exception:
+                logger.exception("Could not remove the incomplete promotion event.")
         raise
     finally:
+        if lkg_backup_root is not None and lkg_backup_root.exists():
+            shutil.rmtree(lkg_backup_root)
         if owns_engine:
             db_engine.dispose()
 
@@ -528,21 +612,62 @@ def restore_last_known_good(
     return pointer["version"]
 
 
+def initialize_local_champion(
+    artifact_dir: Path,
+    registration: ModelRegistration,
+    *,
+    artifact_version: str | None = None,
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
+    last_known_good_dir: Path = DEFAULT_LAST_KNOWN_GOOD_DIR,
+) -> None:
+    """Persist the first registered baseline for offline startup and rollback."""
+    artifact_path = Path(artifact_dir)
+    if not artifact_path.is_dir():
+        raise FileNotFoundError(f"Baseline model artifact does not exist: {artifact_path}")
+    root = Path(artifacts_dir)
+    now = datetime.now(timezone.utc)
+    pointer = {
+        "version": artifact_version or artifact_path.name,
+        "promoted_at": now.isoformat(),
+        "model_name": registration.model_name,
+        "registry_version": registration.model_version,
+    }
+    local_artifact = root / pointer["version"]
+    if not local_artifact.is_dir():
+        copy_model_artifact(artifact_path, local_artifact)
+    copy_model_artifact(artifact_path, Path(last_known_good_dir))
+    _atomic_write(
+        root / "last_known_good.json",
+        (json.dumps(pointer, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    _atomic_write(
+        root / "champion.json",
+        (json.dumps(pointer, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
 def rollback_promotion(
     run_id: uuid.UUID,
     candidate_version: str,
     *,
     artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
+    last_known_good_dir: Path = DEFAULT_LAST_KNOWN_GOOD_DIR,
+    registration: ModelRegistration | None = None,
     engine: Engine | None = None,
     reason: str,
 ) -> str:
-    """Restore the prior pointer and mark its promotion event as rolled back."""
+    """Restore the previous local artifact and alias after a failed serving smoke test."""
     root = Path(artifacts_dir)
     champion_path = root / "champion.json"
     last_known_good_path = root / "last_known_good.json"
+    last_good_dir = Path(last_known_good_dir)
+    if registration is None:
+        raise ValueError("An MLflow registration is required to roll back a promotion.")
     db_engine = engine or create_db_engine(Settings())
     owns_engine = engine is None
     previous_pointer: bytes | None = None
+    current_alias_version = get_champion_alias_version(_tracking_settings(registration))
+    alias_update_attempted = False
     try:
         with db_engine.begin() as connection:
             connection.execute(
@@ -552,20 +677,46 @@ def rollback_promotion(
             current = _read_pointer(champion_path)
             if current is None or current["version"] != candidate_version:
                 raise RuntimeError("Champion pointer changed; refusing unsafe rollback.")
-            previous_pointer = champion_path.read_bytes()
-            previous = _read_pointer(last_known_good_path)
-            if previous is None:
-                raise FileNotFoundError("Cannot roll back without last_known_good.json.")
             event = connection.execute(
                 select(PromotionEvent.__table__)
                 .where(PromotionEvent.run_id == run_id)
                 .with_for_update()
             ).mappings().one()
             if (
+                event["decision"] == "ROLLBACK"
+                and event["candidate_version"] == candidate_version
+            ):
+                restored = _read_pointer(last_known_good_path)
+                if restored is None:
+                    raise FileNotFoundError("Cannot repeat rollback without last_known_good.json.")
+                return restored["version"]
+            if (
                 event["decision"] != "promoted"
                 or event["candidate_version"] != candidate_version
             ):
                 raise ValueError("Promotion event does not match the candidate being rolled back.")
+            previous_pointer = champion_path.read_bytes()
+            previous = _read_pointer(last_known_good_path)
+            if previous is None:
+                raise FileNotFoundError("Cannot roll back without last_known_good.json.")
+            ModelStore(last_good_dir)
+            restored_artifact = root / previous["version"]
+            copy_model_artifact(last_good_dir, restored_artifact)
+            registry_version = previous.get("registry_version")
+            if registry_version is None:
+                registry_version = find_registry_version_for_candidate(
+                    previous["version"],
+                    _tracking_settings(registration),
+                )
+            alias_update_attempted = True
+            if registry_version is None:
+                restore_champion_alias(registration, None)
+            else:
+                set_champion_alias_version(
+                    str(registry_version),
+                    _tracking_settings(registration),
+                )
+            set_decision_tag(registration, "ROLLBACK")
 
             _atomic_write(
                 champion_path,
@@ -574,23 +725,101 @@ def rollback_promotion(
             gates = list(event["gate_results"])
             gates.append(
                 {
-                    "name": "serving_smoke_test",
+                    "name": "rollback",
                     "passed": False,
-                    "value": None,
-                    "threshold": "healthy candidate serving",
+                    "value": candidate_version,
+                    "threshold": "previous approved version",
                     "reason": reason,
                 }
             )
             connection.execute(
                 PromotionEvent.__table__.update()
                 .where(PromotionEvent.run_id == run_id)
-                .values(decision="rollback", gate_results=gates)
+                .values(decision="ROLLBACK", gate_results=gates)
             )
     except Exception:
         if previous_pointer is not None:
-            _restore_files({champion_path: previous_pointer})
+            try:
+                _restore_files({champion_path: previous_pointer})
+            except Exception:
+                logger.exception("Could not restore the champion pointer after rollback failure.")
+        if alias_update_attempted:
+            try:
+                if current_alias_version is None:
+                    restore_champion_alias(registration, None)
+                else:
+                    set_champion_alias_version(
+                        current_alias_version,
+                        _tracking_settings(registration),
+                    )
+                set_decision_tag(registration, "SUCCEEDED")
+            except Exception:
+                logger.exception("Could not restore MLflow state after rollback failure.")
         raise
     finally:
         if owns_engine:
             db_engine.dispose()
     return previous["version"]
+
+
+def rollback(
+    reason: str,
+    *,
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
+    last_known_good_dir: Path = DEFAULT_LAST_KNOWN_GOOD_DIR,
+    engine: Engine | None = None,
+    tracking_settings: MlflowTrackingSettings | None = None,
+) -> str:
+    """Roll the current champion back to the durable last-known-good artifact."""
+    if not reason.strip():
+        raise ValueError("Rollback reason must not be empty.")
+    root = Path(artifacts_dir)
+    current = _read_pointer(root / "champion.json")
+    if current is None:
+        raise FileNotFoundError(f"No champion pointer exists under {root}.")
+    runtime_tracking = tracking_settings or MlflowTrackingSettings()
+    current_registry_version = get_champion_alias_version(runtime_tracking)
+    if current_registry_version is None:
+        raise ValueError("The configured MLflow champion alias is not set.")
+    db_engine = engine or create_db_engine(Settings())
+    owns_engine = engine is None
+    try:
+        with db_engine.connect() as connection:
+            event = connection.execute(
+                select(PromotionEvent.__table__)
+                .where(
+                    PromotionEvent.candidate_version == current["version"],
+                    PromotionEvent.decision == "promoted",
+                )
+                .order_by(PromotionEvent.created_at.desc())
+                .limit(1)
+            ).mappings().first()
+    finally:
+        if owns_engine:
+            db_engine.dispose()
+    if event is None:
+        raise ValueError("No successful promotion event matches the current champion.")
+    registration = ModelRegistration(
+        run_id="rollback",
+        model_name=runtime_tracking.model_name,
+        model_version=current_registry_version,
+        tracking_uri=runtime_tracking.mlflow_tracking_uri,
+        model_alias=runtime_tracking.model_alias,
+    )
+    return rollback_promotion(
+        event["run_id"],
+        current["version"],
+        artifacts_dir=root,
+        last_known_good_dir=last_known_good_dir,
+        registration=registration,
+        engine=engine,
+        reason=reason,
+    )
+
+
+def _tracking_settings(registration: ModelRegistration) -> MlflowTrackingSettings:
+    return MlflowTrackingSettings(
+        mlflow_tracking_uri=registration.tracking_uri,
+        model_name=registration.model_name,
+        model_alias=registration.model_alias,
+    )

@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.schemas import CustomerFeatures, PredictionResponse
+from app.core.model_loader import ModelStore, ModelStoreRef
 from app.db.models import PredictionEvent
 from app.monitoring.metrics import (
     CONTENT_TYPE_LATEST,
@@ -22,6 +23,13 @@ from app.monitoring.metrics import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+def _active_model(request: Request) -> tuple[ModelStore | None, ModelStoreRef | None]:
+    model_ref = getattr(request.app.state, "model_ref", None)
+    if model_ref is not None:
+        return model_ref.get(), model_ref
+    return getattr(request.app.state, "model_store", None), None
 
 
 def log_prediction(event: dict[str, Any], session_factory: Any) -> bool:
@@ -53,13 +61,21 @@ def log_prediction(event: dict[str, Any], session_factory: Any) -> bool:
 @router.post("/predict", response_model=PredictionResponse)
 def predict(features: CustomerFeatures, request: Request) -> PredictionResponse:
     """Return a churn prediction from the active model."""
-    model_store = getattr(request.app.state, "model_store", None)
+    model_store, model_ref = _active_model(request)
     if model_store is None:
         raise HTTPException(status_code=503, detail="Model is not loaded")
 
     started = time.perf_counter()
     feature_payload = features.model_dump()
-    predicted_class, probability = model_store.predict(feature_payload)
+    try:
+        predicted_class, probability = model_store.predict(feature_payload)
+    except Exception as exc:
+        if model_ref is not None:
+            model_ref.report_serving_failure(
+                model_store,
+                f"POST /predict failed: {type(exc).__name__}.",
+            )
+        raise
     predictions_total.labels(predicted_class=str(predicted_class)).inc()
     prediction_id = uuid4()
     log_prediction(
@@ -92,16 +108,23 @@ def health() -> dict[str, str]:
 @router.get("/ready")
 def ready(request: Request) -> dict[str, str]:
     """Return readiness only when both model and database are available."""
-    model_store = getattr(request.app.state, "model_store", None)
+    model_store, model_ref = _active_model(request)
     if model_store is None:
         raise HTTPException(status_code=503, detail="Model is not loaded")
     engine = getattr(request.app.state, "db_engine", None)
     if engine is None:
+        if model_ref is not None:
+            model_ref.report_serving_failure(model_store, "GET /ready failed: database absent.")
         raise HTTPException(status_code=503, detail="Database is not configured")
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
     except SQLAlchemyError:
+        if model_ref is not None:
+            model_ref.report_serving_failure(
+                model_store,
+                "GET /ready failed: database unavailable.",
+            )
         raise HTTPException(status_code=503, detail="Database is unavailable") from None
     return {"status": "ready"}
 
@@ -109,7 +132,7 @@ def ready(request: Request) -> dict[str, str]:
 @router.get("/model-info")
 def model_info(request: Request) -> dict[str, str | float]:
     """Return metadata for the active model."""
-    model_store = getattr(request.app.state, "model_store", None)
+    model_store, _ = _active_model(request)
     if model_store is None:
         raise HTTPException(status_code=503, detail="Model is not loaded")
     return {
@@ -117,6 +140,7 @@ def model_info(request: Request) -> dict[str, str | float]:
         "loaded_at": model_store.loaded_at.isoformat(),
         "schema_hash": model_store.schema_hash,
         "threshold": model_store.threshold,
+        "source": model_store.source,
     }
 
 

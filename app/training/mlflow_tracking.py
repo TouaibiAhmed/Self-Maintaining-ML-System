@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
 from typing import Any
 
+import joblib
 import mlflow
 import mlflow.sklearn
 from mlflow import MlflowClient
@@ -111,6 +116,7 @@ def log_and_register_model(
     trigger_source: str,
     decision: str,
     run_name: str,
+    candidate_version: str | None = None,
     settings: MlflowTrackingSettings | None = None,
 ) -> ModelRegistration:
     """Log a fitted model and provenance, then create its registry version."""
@@ -131,6 +137,8 @@ def log_and_register_model(
         "dataset_version": dataset_version,
         "git_commit": git_commit or "unknown",
     }
+    if candidate_version is not None:
+        tags["candidate_version"] = candidate_version
     logged_params = _normalize_params(
         {
             **params,
@@ -213,6 +221,110 @@ def get_champion_alias_version(
     runtime_settings = settings or MlflowTrackingSettings()
     registered_model = _client(runtime_settings).get_registered_model(runtime_settings.model_name)
     return registered_model.aliases.get(runtime_settings.model_alias)
+
+
+def set_champion_alias_version(
+    version: str,
+    settings: MlflowTrackingSettings | None = None,
+) -> None:
+    """Assign the configured champion alias to a specific registry version."""
+    runtime_settings = settings or MlflowTrackingSettings()
+    _client(runtime_settings).set_registered_model_alias(
+        runtime_settings.model_name,
+        runtime_settings.model_alias,
+        version,
+    )
+
+
+def download_registered_model(
+    version: str,
+    *,
+    cache_dir: Path,
+    settings: MlflowTrackingSettings | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Materialize one approved MLflow version in the API's local artifact layout."""
+    runtime_settings = settings or MlflowTrackingSettings()
+    client = _client(runtime_settings)
+    registered_version = client.get_model_version(runtime_settings.model_name, version)
+    if registered_version.tags.get("decision") != "SUCCEEDED":
+        raise ValueError(f"MLflow model version {version} is not approved.")
+    run = client.get_run(registered_version.run_id)
+    threshold = float(run.data.params.get("threshold", "0.5"))
+    if not 0.0 < threshold < 1.0:
+        raise ValueError(f"MLflow model version {version} has an invalid threshold.")
+
+    cache_root = Path(cache_dir) / "registered_models"
+    model_key = hashlib.sha256(runtime_settings.model_name.encode("utf-8")).hexdigest()[:16]
+    version_dir = cache_root / model_key / version
+    expected_files = (
+        "model.joblib",
+        "feature_schema.json",
+        "metrics.json",
+        "registry_metadata.json",
+    )
+    if version_dir.is_dir() and all((version_dir / name).is_file() for name in expected_files):
+        return version_dir, dict(registered_version.tags)
+
+    version_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{version}.", dir=version_dir.parent)
+    )
+    try:
+        model = mlflow.sklearn.load_model(
+            model_uri=f"models:/{runtime_settings.model_name}/{version}"
+        )
+        schema_download = mlflow.artifacts.download_artifacts(
+            run_id=registered_version.run_id,
+            artifact_path="model_metadata/feature_schema.json",
+            dst_path=str(staging_dir / "schema"),
+            tracking_uri=runtime_settings.mlflow_tracking_uri,
+            registry_uri=runtime_settings.mlflow_tracking_uri,
+        )
+        schema_path = Path(schema_download)
+        if not schema_path.is_file():
+            raise FileNotFoundError("MLflow model is missing feature_schema.json.")
+        joblib.dump(model, staging_dir / "model.joblib")
+        shutil.copy2(schema_path, staging_dir / "feature_schema.json")
+        (staging_dir / "metrics.json").write_text(
+            json.dumps({"threshold": threshold}),
+            encoding="utf-8",
+        )
+        metadata = {
+            "registry_version": version,
+            "model_name": runtime_settings.model_name,
+            "tracking_run_id": registered_version.run_id,
+            "promotion_run_id": registered_version.tags.get("run_id", ""),
+            "candidate_version": registered_version.tags.get("candidate_version", ""),
+        }
+        (staging_dir / "registry_metadata.json").write_text(
+            json.dumps(metadata, sort_keys=True),
+            encoding="utf-8",
+        )
+        if version_dir.exists():
+            shutil.rmtree(version_dir)
+        os.replace(staging_dir, version_dir)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+    return version_dir, dict(registered_version.tags)
+
+
+def find_registry_version_for_candidate(
+    candidate_version: str,
+    settings: MlflowTrackingSettings,
+) -> str | None:
+    """Resolve a local artifact version to its registered MLflow version."""
+    versions = _client(settings).search_model_versions(
+        f"name='{settings.model_name}'"
+    )
+    matching = [
+        version
+        for version in versions
+        if version.tags.get("candidate_version") == candidate_version
+    ]
+    if not matching:
+        return None
+    return max(matching, key=lambda version: int(version.version)).version
 
 
 def set_champion_alias(

@@ -18,13 +18,14 @@ from app.core.config import Settings
 from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, EXPECTED_FEATURE_DTYPES
 from app.db.models import PromotionEvent, RetrainingRun
 from app.db.session import engine
-from app.training.mlflow_tracking import ModelRegistration
-from app.training.promote import GateResult, promote
+from app.training.mlflow_tracking import MlflowTrackingSettings, ModelRegistration
+from app.training.promote import GateResult, promote, rollback
 from app.training.run_retraining import RunRetrainingConfig, run_retraining
 from app.training.state import RetrainingState
 from app.training.train import _make_pipeline
 
 workflow_module = importlib.import_module("app.training.run_retraining")
+promotion_module = importlib.import_module("app.training.promote")
 
 
 def _labeled_frame(rows: int = 240) -> pd.DataFrame:
@@ -104,6 +105,7 @@ def _configure_run(
         min_per_class=30,
         cooldown_hours=24,
         bootstrap_n=10,
+        last_known_good_dir=tmp_path / "last-known-good",
     )
     config = RunRetrainingConfig(
         artifacts_dir=artifacts,
@@ -154,9 +156,10 @@ def _configure_run(
     )
     monkeypatch.setattr(workflow_module, "log_evaluation_metrics", lambda *_: None)
     monkeypatch.setattr(workflow_module, "set_decision_tag", lambda *_: None)
-    monkeypatch.setattr(workflow_module, "get_champion_alias_version", lambda *_: "1")
-    monkeypatch.setattr(workflow_module, "set_champion_alias", lambda *_: None)
-    monkeypatch.setattr(workflow_module, "restore_champion_alias", lambda *_: None)
+    monkeypatch.setattr(promotion_module, "get_champion_alias_version", lambda *_: "1")
+    monkeypatch.setattr(promotion_module, "set_champion_alias", lambda *_: None)
+    monkeypatch.setattr(promotion_module, "set_decision_tag", lambda *_: None)
+    monkeypatch.setattr(promotion_module, "restore_champion_alias", lambda *_: None)
     return settings, config, frame, champion_path
 
 
@@ -530,7 +533,10 @@ def test_second_retraining_call_inside_cooldown_is_skipped(
         _cleanup(run_ids)
 
 
-def test_promote_is_idempotent_for_a_run_id(tmp_path: Path) -> None:
+def test_promote_is_idempotent_for_a_run_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     artifacts = tmp_path / "artifacts"
     champion, candidate = artifacts / "champion-v1", artifacts / "candidate-v2"
     champion.mkdir(parents=True)
@@ -539,6 +545,17 @@ def test_promote_is_idempotent_for_a_run_id(tmp_path: Path) -> None:
     pointer.write_text(json.dumps({"version": champion.name}), encoding="utf-8")
     run_id = uuid.uuid4()
     gates = [GateResult(f"gate-{index}", True, 1, 1, "passed") for index in range(7)]
+    registration = ModelRegistration(
+        run_id="mlflow-run",
+        model_name="churn-model-test",
+        model_version="2",
+        tracking_uri="http://127.0.0.1:5000",
+        model_alias="champion",
+    )
+    monkeypatch.setattr(promotion_module, "get_champion_alias_version", lambda *_: "1")
+    monkeypatch.setattr(promotion_module, "set_champion_alias", lambda *_: None)
+    monkeypatch.setattr(promotion_module, "set_decision_tag", lambda *_: None)
+    monkeypatch.setattr(promotion_module, "restore_champion_alias", lambda *_: None)
 
     try:
         first = promote(
@@ -547,6 +564,8 @@ def test_promote_is_idempotent_for_a_run_id(tmp_path: Path) -> None:
             champion.name,
             gates,
             artifacts_dir=artifacts,
+            last_known_good_dir=tmp_path / "last-known-good",
+            registration=registration,
             engine=engine,
         )
         second = promote(
@@ -555,6 +574,8 @@ def test_promote_is_idempotent_for_a_run_id(tmp_path: Path) -> None:
             champion.name,
             gates,
             artifacts_dir=artifacts,
+            last_known_good_dir=tmp_path / "last-known-good",
+            registration=registration,
             engine=engine,
         )
 
@@ -569,5 +590,95 @@ def test_promote_is_idempotent_for_a_run_id(tmp_path: Path) -> None:
                 .where(PromotionEvent.run_id == run_id)
             )
         assert count == 1
+    finally:
+        _cleanup([run_id])
+
+
+def test_rollback_restores_last_known_good_artifact_and_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings, config, _, champion_path = _configure_run(tmp_path, monkeypatch)
+    candidate_version = "candidate-rollback"
+    candidate_path = config.artifacts_dir / candidate_version
+    shutil.copytree(champion_path, candidate_path)
+    (config.artifacts_dir / "champion.json").write_text(
+        json.dumps({"version": champion_path.name}),
+        encoding="utf-8",
+    )
+    run_id = uuid.uuid4()
+    registration = ModelRegistration(
+        run_id="mlflow-run-id",
+        model_name="churn-model-test",
+        model_version="2",
+        tracking_uri="http://127.0.0.1:5000",
+        model_alias="champion",
+    )
+    active_alias = {"version": "1"}
+    monkeypatch.setattr(
+        promotion_module,
+        "get_champion_alias_version",
+        lambda *_: active_alias["version"],
+    )
+    monkeypatch.setattr(
+        promotion_module,
+        "set_champion_alias",
+        lambda _: active_alias.update(version=registration.model_version),
+    )
+    monkeypatch.setattr(
+        promotion_module,
+        "set_champion_alias_version",
+        lambda version, *_: active_alias.update(version=version),
+    )
+    monkeypatch.setattr(
+        promotion_module,
+        "set_decision_tag",
+        lambda *_: None,
+    )
+    monkeypatch.setattr(
+        promotion_module,
+        "restore_champion_alias",
+        lambda _, version: active_alias.update(version=version),
+    )
+    gates = [GateResult(f"gate-{index}", True, 1, 1, "passed") for index in range(7)]
+
+    try:
+        promotion = promote(
+            run_id,
+            candidate_version,
+            champion_path.name,
+            gates,
+            artifacts_dir=config.artifacts_dir,
+            last_known_good_dir=settings.last_known_good_dir,
+            registration=registration,
+            engine=engine,
+        )
+        assert promotion["promoted"] is True
+        assert active_alias["version"] == "2"
+        assert (settings.last_known_good_dir / "model.joblib").is_file()
+
+        restored = rollback(
+            "integration rollback",
+            artifacts_dir=config.artifacts_dir,
+            last_known_good_dir=settings.last_known_good_dir,
+            engine=engine,
+            tracking_settings=MlflowTrackingSettings(
+                mlflow_tracking_uri=registration.tracking_uri,
+                model_name=registration.model_name,
+                model_alias=registration.model_alias,
+            ),
+        )
+
+        assert restored == champion_path.name
+        assert active_alias["version"] == "1"
+        assert json.loads(
+            (config.artifacts_dir / "champion.json").read_text(encoding="utf-8")
+        )["version"] == champion_path.name
+        assert (config.artifacts_dir / champion_path.name / "model.joblib").is_file()
+        with engine.connect() as connection:
+            decision = connection.execute(
+                select(PromotionEvent.decision).where(PromotionEvent.run_id == run_id)
+            ).scalar_one()
+        assert decision == "ROLLBACK"
     finally:
         _cleanup([run_id])

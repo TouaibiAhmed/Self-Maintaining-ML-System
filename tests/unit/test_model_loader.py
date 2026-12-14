@@ -1,9 +1,12 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
+import numpy as np
 import pytest
 
-from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, ModelStore
+from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, ModelStore, ModelStoreRef
 from app.training.train import TrainConfig, train
 
 
@@ -43,6 +46,45 @@ def _features() -> dict[str, object]:
         "MonthlyCharges": 29.85,
         "TotalCharges": 29.85,
     }
+
+
+class _ConstantProbabilityModel:
+    def __init__(self, probability: float) -> None:
+        self.probability = probability
+
+    def predict_proba(self, frame) -> np.ndarray:
+        return np.tile([1.0 - self.probability, self.probability], (len(frame), 1))
+
+
+def test_concurrent_model_swaps_never_expose_partial_store(model_dir: Path) -> None:
+    first = ModelStore(model_dir, model_version="first")
+    second = ModelStore(model_dir, model_version="second")
+    first.active_model = _ConstantProbabilityModel(0.25)
+    second.active_model = _ConstantProbabilityModel(0.75)
+    model_ref = ModelStoreRef(first)
+    start = Event()
+
+    def predict_repeatedly() -> list[tuple[str, float]]:
+        start.wait()
+        observed: list[tuple[str, float]] = []
+        for _ in range(100):
+            active = model_ref.get()
+            assert active is not None
+            observed.append((active.model_version, active.predict(_features())[1]))
+        return observed
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = [executor.submit(predict_repeatedly) for _ in range(8)]
+        start.set()
+        for index in range(100):
+            model_ref.swap(second if index % 2 == 0 else first)
+        observations = [item for future in results for item in future.result()]
+
+    assert len(observations) == 800
+    assert all(
+        (version, probability) in {("first", 0.25), ("second", 0.75)}
+        for version, probability in observations
+    )
 
 
 def test_model_loads_and_predicts(model_dir: Path) -> None:

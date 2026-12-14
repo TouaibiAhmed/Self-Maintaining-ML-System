@@ -24,11 +24,8 @@ from .evaluate import evaluate_models
 from .mlflow_tracking import (
     MlflowTrackingSettings,
     ModelRegistration,
-    get_champion_alias_version,
     log_and_register_model,
     log_evaluation_metrics,
-    restore_champion_alias,
-    set_champion_alias,
     set_decision_tag,
 )
 from .promote import (
@@ -95,8 +92,6 @@ def run_retraining(
     dataset_version: str | None = None
     champion_version: str | None = None
     registration: ModelRegistration | None = None
-    previous_alias_version: str | None = None
-    alias_update_attempted = False
     promoted = False
     result: RetrainingResult | None = None
 
@@ -212,6 +207,7 @@ def run_retraining(
                 "classifier": "LogisticRegression",
                 "class_weight": "balanced",
                 "max_iter": 1000,
+                "threshold": 0.5,
                 "base_training_rows": len(base_train),
                 "new_training_rows": len(train_part),
                 "training_artifact_metrics": candidate.get("metrics", {}),
@@ -224,6 +220,7 @@ def run_retraining(
             trigger_source=trigger_source,
             decision="PENDING",
             run_name=f"retraining-{run_id}",
+            candidate_version=candidate_version,
             settings=MlflowTrackingSettings(),
         )
 
@@ -303,6 +300,8 @@ def run_retraining(
             champion_version=champion_version,
             gates=gates,
             artifacts_dir=runtime_config.artifacts_dir,
+            last_known_good_dir=runtime_settings.last_known_good_dir,
+            registration=registration,
             engine=db_engine,
         )
         if not promotion["promoted"]:
@@ -331,6 +330,8 @@ def run_retraining(
                 run_id,
                 candidate_version,
                 artifacts_dir=runtime_config.artifacts_dir,
+                last_known_good_dir=runtime_settings.last_known_good_dir,
+                registration=registration,
                 engine=db_engine,
                 reason=serving_reason,
             )
@@ -353,11 +354,6 @@ def run_retraining(
             )
             return _build_result(run_id, state, gates, champion_version)
 
-        tracking_settings = MlflowTrackingSettings()
-        previous_alias_version = get_champion_alias_version(tracking_settings)
-        alias_update_attempted = True
-        set_champion_alias(registration)
-        set_decision_tag(registration, RetrainingState.SUCCEEDED.value)
         _complete_success(
             db_engine,
             run_id,
@@ -368,7 +364,6 @@ def run_retraining(
         state = RetrainingState.SUCCEEDED
         champion_version = candidate_version
         promoted = False
-        alias_update_attempted = False
         return _build_result(run_id, state, gates, champion_version)
     except Exception as exc:
         failure_reason = f"{type(exc).__name__} during retraining; candidate was not accepted."
@@ -378,18 +373,14 @@ def run_retraining(
                     run_id,
                     candidate_version,
                     artifacts_dir=runtime_config.artifacts_dir,
+                    last_known_good_dir=runtime_settings.last_known_good_dir,
+                    registration=registration,
                     engine=db_engine,
                     reason=failure_reason,
                 )
                 promoted = False
             except Exception:
                 logger.exception("Could not roll back promoted candidate run_id=%s", run_id)
-        if alias_update_attempted and registration is not None:
-            try:
-                restore_champion_alias(registration, previous_alias_version)
-                alias_update_attempted = False
-            except Exception:
-                logger.exception("Could not restore MLflow alias run_id=%s", run_id)
         if report is not None:
             gates = apply_gates(
                 data_report=report,

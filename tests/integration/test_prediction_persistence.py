@@ -1,12 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from app.api import routes
 from app.api.main import create_app
 from app.core.config import Settings
+from app.core.model_loader import ModelStore
 from app.db.session import engine
 from app.training.train import TrainConfig, train
 
@@ -89,6 +90,28 @@ def test_prediction_creates_traceable_event(transactional_client) -> None:
     assert row[0]["latency_ms"] >= 0
 
 
+def test_prediction_event_records_model_version_that_served_request(
+    transactional_client,
+    settings: Settings,
+) -> None:
+    client, connection = transactional_client
+    active = ModelStore(settings.model_dir, model_version="registry-version-after-swap")
+    client.app.state.model_ref.swap(active)
+
+    response = client.post("/predict", json=_features())
+    prediction_id = response.json()["prediction_id"]
+    stored_version = connection.execute(
+        text(
+            "SELECT model_version FROM prediction_events "
+            "WHERE prediction_id = CAST(:prediction_id AS UUID)"
+        ),
+        {"prediction_id": prediction_id},
+    ).scalar_one()
+
+    assert response.status_code == 200
+    assert stored_version == response.json()["model_version"] == "registry-version-after-swap"
+
+
 class FailingSession:
     def add(self, event) -> None:
         self.event = event
@@ -115,11 +138,24 @@ def test_database_insert_failure_keeps_prediction_and_rolls_back(
     failing_session = FailingSession()
     with TestClient(application) as client:
         application.state.session_factory = lambda: failing_session
-        routes.prediction_log_error_count = 0
+        before = client.get("/metrics").text
         response = client.post("/predict", json=_features())
+        after = client.get("/metrics").text
 
     assert response.status_code == 200
-    assert routes.prediction_log_error_count == 1
+    before_count = next(
+        sample.value
+        for family in text_string_to_metric_families(before)
+        for sample in family.samples
+        if sample.name == "prediction_log_failures_total"
+    )
+    after_count = next(
+        sample.value
+        for family in text_string_to_metric_families(after)
+        for sample in family.samples
+        if sample.name == "prediction_log_failures_total"
+    )
+    assert after_count == before_count + 1
     assert failing_session.rolled_back is True
     assert failing_session.closed is True
 
