@@ -199,19 +199,21 @@ def run_retraining(
         candidate_path = Path(candidate["artifact_path"])
         candidate_store = ModelStore(candidate_path)
         candidate_metadata = candidate.get("metadata") or {}
+        classifier = candidate_metadata.get("classifier", "LogisticRegression")
+        training_params = {
+            "seed": runtime_config.seed,
+            "classifier": classifier,
+            "threshold": candidate_store.threshold,
+            "base_training_rows": len(base_train),
+            "new_training_rows": len(train_part),
+            "training_artifact_metrics": candidate.get("metrics", {}),
+        }
+        if classifier == "LogisticRegression":
+            training_params.update({"class_weight": "balanced", "max_iter": 1000})
         registration = log_and_register_model(
             model=candidate_store.active_model,
             feature_schema_path=candidate_path / "feature_schema.json",
-            params={
-                "seed": runtime_config.seed,
-                "classifier": "LogisticRegression",
-                "class_weight": "balanced",
-                "max_iter": 1000,
-                "threshold": 0.5,
-                "base_training_rows": len(base_train),
-                "new_training_rows": len(train_part),
-                "training_artifact_metrics": candidate.get("metrics", {}),
-            },
+            params=training_params,
             metrics=candidate.get("metrics", {}),
             dataset_version=dataset_version,
             git_commit=candidate_metadata.get("git_commit"),

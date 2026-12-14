@@ -192,6 +192,57 @@ interval, Contract-segment safety, artifact smoke test, and reproducibility
 metadata. Rejected candidates do not change the champion. The `full` profile
 also enables the Airflow DAG for scheduled and eligible alert-triggered runs.
 
+## Experimental evaluation
+
+Run experiments from the repository root with the Python 3.11 environment
+active, the `.env` host database/MLflow URLs configured, and the Core profile
+healthy (`.\scripts\dev.ps1 up-core`). The runner uses the existing API,
+simulator, label delivery, monitor, and retraining workflow. It replays 1,500
+synthetic rows at 40 requests/second per repetition and saves each measured
+result as `docs/results/<unique-run-id>.json`. The exact sampled feature/label
+snapshot is also retained under `data/processed/experiments/` and identified
+by its SHA-256 in the result.
+
+```powershell
+python scripts\run_experiment.py --experiment A --seed 42 --repetitions 3
+python scripts\run_experiment.py --experiment B --seed 42 --repetitions 1
+python scripts\run_experiment.py --experiment C --seed 42 --repetitions 1
+python scripts\run_experiment.py --experiment D --seed 42 --repetitions 1
+python scripts\run_experiment.py --experiment E --seed 42 --repetitions 1
+python scripts\run_experiment.py --experiment F --seed 42 --repetitions 1
+python scripts\run_experiment.py --experiment G --seed 42 --repetitions 1
+```
+
+After running experiments, generate the report and figures with:
+
+```powershell
+python scripts\make_report.py
+```
+
+The generator reads only `docs/results/*.json`, writes
+`docs/experiment-results.md` and figures under `docs/figures/`. Missing result
+files or measurements are reported as `not measured`; it does not fill gaps
+with estimates.
+
+Experiment A measures baseline drift alerts; B applies feature drift without
+changing labels; C applies synthetic concept drift and only attempts
+retraining if labeled performance actually declines; D exercises ordinary
+gated retraining; E evaluates a constant-negative candidate against the real
+holdout; F injects training, registry, artifact, and schema failures in
+process without stopping services; and optional G sends invalid requests to
+measure API error responses. Drift alone never starts training. The retraining
+workflow's configured cooldown is not bypassed, so attempts may be recorded as
+skipped after a recent non-failed run.
+
+Results include seeds, Git revision, data hashes, configured thresholds,
+champion versions, monitoring/retraining IDs, event and label counts,
+label coverage, gate outcomes, and measured time intervals. Unavailable
+measurements are `null`; the runner does not infer a result from drift or
+training accuracy. Labels are delivered immediately by the simulator, so
+label timing is not a real-world delay estimate. All scenarios use synthetic
+traffic derived from a public dataset and are not evidence of business
+improvement.
+
 ## Observability and service URLs
 
 All published ports bind to localhost:
