@@ -54,9 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         set_active_model_version(None)
         try:
             application.state.db_engine = create_db_engine(runtime_settings)
-            application.state.session_factory = create_session_factory(
-                application.state.db_engine
-            )
+            application.state.session_factory = create_session_factory(application.state.db_engine)
         except (OSError, ValueError) as exc:
             logger.error(
                 "database_configuration_failed",
@@ -189,9 +187,7 @@ def _load_local_fallback(settings: Settings) -> ModelStore:
             fallback = ModelStore(
                 fallback_dir,
                 model_version=str(
-                    pointer.get("registry_version")
-                    or pointer.get("version")
-                    or fallback_dir.name
+                    pointer.get("registry_version") or pointer.get("version") or fallback_dir.name
                 ),
                 source="local_fallback",
             )

@@ -29,9 +29,7 @@ def test_database_url_escapes_password_characters() -> None:
 
 def test_database_url_rejects_missing_credentials() -> None:
     with pytest.raises(RuntimeError, match="POSTGRES_PASSWORD"):
-        database_url_from_environment(
-            {"POSTGRES_USER": "mlops", "POSTGRES_DB": "mlops"}
-        )
+        database_url_from_environment({"POSTGRES_USER": "mlops", "POSTGRES_DB": "mlops"})
 
 
 def test_main_sets_database_url_before_replacing_process(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -46,6 +44,4 @@ def test_main_sets_database_url_before_replacing_process(monkeypatch: pytest.Mon
     assert os.environ["DATABASE_URL"] == (
         "postgresql+psycopg://mlops:local-only@postgres:5432/mlops"
     )
-    assert calls == [
-        (sys.executable, [sys.executable, "scripts/initialize_db.py"])
-    ]
+    assert calls == [(sys.executable, [sys.executable, "scripts/initialize_db.py"])]

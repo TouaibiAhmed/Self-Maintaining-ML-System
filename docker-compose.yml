@@ -255,6 +255,8 @@ services:
       dockerfile: Dockerfile
     profiles: ["core", "full"]
     restart: unless-stopped
+    environment:
+      MLFLOW_SERVER_ALLOWED_HOSTS: "${MLFLOW_SERVER_ALLOWED_HOSTS:-mlflow:5000,localhost:5000,127.0.0.1:5000}"
     command:
       - mlflow
       - server

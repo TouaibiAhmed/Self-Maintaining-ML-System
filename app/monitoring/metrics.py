@@ -160,9 +160,7 @@ def update_monitor_metrics(result: Any) -> None:
     f1 = performance.get("f1")
     recall = performance.get("recall")
     labeled_f1.set(float(f1) if metric_status == "ok" and f1 is not None else math.nan)
-    labeled_recall.set(
-        float(recall) if metric_status == "ok" and recall is not None else math.nan
-    )
+    labeled_recall.set(float(recall) if metric_status == "ok" and recall is not None else math.nan)
 
     drift_share.set(float(result.drift_share) if result.drift_share is not None else math.nan)
     drift_detected.set(

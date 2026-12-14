@@ -126,9 +126,7 @@ def _run_external_stage(stage: str, **context: Any) -> Any:
     payload = {
         "stage": stage,
         "dag_run_id": str(getattr(dag_run, "run_id", "")),
-        "run_type": str(
-            getattr(getattr(dag_run, "run_type", None), "value", "manual")
-        ),
+        "run_type": str(getattr(getattr(dag_run, "run_type", None), "value", "manual")),
         "conf": dict(getattr(dag_run, "conf", None) or {}),
         "upstream": _xcom_outputs(task_instance),
         "run_context": task_instance.xcom_pull(
@@ -152,9 +150,7 @@ def _failure_callback(context: dict[str, Any]) -> None:
     payload = {
         "stage": "record_failure",
         "dag_run_id": str(getattr(dag_run, "run_id", "")),
-        "run_type": str(
-            getattr(getattr(dag_run, "run_type", None), "value", "manual")
-        ),
+        "run_type": str(getattr(getattr(dag_run, "run_type", None), "value", "manual")),
         "conf": dict(getattr(dag_run, "conf", None) or {}),
         "upstream": _xcom_outputs(task_instance) if task_instance is not None else {},
         "run_context": (
@@ -165,9 +161,7 @@ def _failure_callback(context: dict[str, Any]) -> None:
             if task_instance is not None
             else None
         ),
-        "error": (
-            f"{type(error).__name__}: {error}" if error is not None else "Task failed."
-        ),
+        "error": (f"{type(error).__name__}: {error}" if error is not None else "Task failed."),
     }
     _execute_app_task(payload, timeout_seconds=55)
 

@@ -98,12 +98,8 @@ def _insert_run(run_id: uuid.UUID, state: RetrainingState) -> None:
 
 def _cleanup(run_id: uuid.UUID) -> None:
     with engine.begin() as connection:
-        connection.execute(
-            delete(PromotionEvent.__table__).where(PromotionEvent.run_id == run_id)
-        )
-        connection.execute(
-            delete(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-        )
+        connection.execute(delete(PromotionEvent.__table__).where(PromotionEvent.run_id == run_id))
+        connection.execute(delete(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id))
 
 
 def _feature_frame(rows: int = 12) -> pd.DataFrame:
@@ -181,16 +177,22 @@ def test_repeated_alert_run_id_creates_one_persisted_policy_decision(
     run_id = uuid.UUID(alert_id)
 
     try:
-        assert workflow.check_trigger_and_cooldown(
-            context,
-            engine=engine,
-            config=config,
-        ) is False
-        assert workflow.check_trigger_and_cooldown(
-            context,
-            engine=engine,
-            config=config,
-        ) is False
+        assert (
+            workflow.check_trigger_and_cooldown(
+                context,
+                engine=engine,
+                config=config,
+            )
+            is False
+        )
+        assert (
+            workflow.check_trigger_and_cooldown(
+                context,
+                engine=engine,
+                config=config,
+            )
+            is False
+        )
         with engine.connect() as connection:
             row = connection.execute(
                 select(RetrainingRun.state, RetrainingRun.details).where(
@@ -199,9 +201,10 @@ def test_repeated_alert_run_id_creates_one_persisted_policy_decision(
             ).one()
         assert row.state == "cooldown_blocked"
         assert row.details["airflow"]["check"]["reason"] == "drift_only_collect_evidence"
-        assert context["ti"].values[
-            ("check_trigger_and_cooldown", "run_context")
-        ]["run_id"] == alert_id
+        assert (
+            context["ti"].values[("check_trigger_and_cooldown", "run_context")]["run_id"]
+            == alert_id
+        )
     finally:
         _cleanup(run_id)
 
@@ -223,9 +226,7 @@ def test_validation_rejection_is_terminal_and_non_retryable(
         "ti": FakeTaskInstance(
             {
                 ("check_trigger_and_cooldown", "run_context"): check_context,
-                ("fetch_eligible_labeled_data", "return_value"): {
-                    "data_path": str(empty_path)
-                },
+                ("fetch_eligible_labeled_data", "return_value"): {"data_path": str(empty_path)},
             }
         )
     }

@@ -119,9 +119,9 @@ def split_time_aware(df: pd.DataFrame) -> TimeAwareSplit:
     if df["event_time"].isna().any():
         raise ValueError("Time-aware split cannot use missing event_time values.")
 
-    ordered = df.sort_values(
-        ["event_time", "prediction_id"], kind="mergesort"
-    ).reset_index(drop=True)
+    ordered = df.sort_values(["event_time", "prediction_id"], kind="mergesort").reset_index(
+        drop=True
+    )
     split_at = min(len(ordered) - 1, max(1, int(len(ordered) * 0.70)))
     return TimeAwareSplit(
         new_training_part=ordered.iloc[:split_at].copy(),
@@ -143,9 +143,9 @@ def _snapshot_bytes(df: pd.DataFrame) -> bytes:
         raise ValueError("Snapshot event_time values must not be missing.")
 
     ordered = df.copy()
-    ordered = ordered.sort_values(
-        ["event_time", "prediction_id"], kind="mergesort"
-    ).reset_index(drop=True)
+    ordered = ordered.sort_values(["event_time", "prediction_id"], kind="mergesort").reset_index(
+        drop=True
+    )
     buffer = BytesIO()
     ordered.to_parquet(buffer, index=False, engine="pyarrow")
     return buffer.getvalue()
@@ -166,8 +166,7 @@ def create_snapshot(
     manifest_path = destination / "manifest.json"
 
     class_counts = {
-        int(label): int(count)
-        for label, count in df["Churn"].value_counts(dropna=False).items()
+        int(label): int(count) for label, count in df["Churn"].value_counts(dropna=False).items()
     }
     event_times = pd.to_datetime(df["event_time"], utc=True)
     time_range = {

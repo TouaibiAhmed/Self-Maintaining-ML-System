@@ -114,9 +114,7 @@ def validate_training_frame(
 
     available = [column for column in TRAINING_REQUIRED_COLUMNS if column in df]
     missing_counts = {
-        column: int(df[column].isna().sum())
-        for column in available
-        if df[column].isna().any()
+        column: int(df[column].isna().sum()) for column in available if df[column].isna().any()
     }
     if missing_counts:
         errors.append(
@@ -187,13 +185,9 @@ def validate_training_frame(
             class_counts[label] = int((df["Churn"] == label).sum())
 
     data_errors = tuple(errors)
-    required_rows = (
-        _minimum(cfg, "min_new_labels") if minimum_rows is None else minimum_rows
-    )
+    required_rows = _minimum(cfg, "min_new_labels") if minimum_rows is None else minimum_rows
     required_per_class = (
-        _minimum(cfg, "min_per_class")
-        if minimum_per_class is None
-        else minimum_per_class
+        _minimum(cfg, "min_per_class") if minimum_per_class is None else minimum_per_class
     )
     if isinstance(required_rows, bool) or not isinstance(required_rows, int) or required_rows < 1:
         raise ValueError("minimum_rows must be a positive integer.")
@@ -205,9 +199,7 @@ def validate_training_frame(
         raise ValueError("minimum_per_class must be a positive integer.")
     minimum_errors: list[str] = []
     if len(df) < required_rows:
-        minimum_errors.append(
-            f"Too few rows: found {len(df)}, require at least {required_rows}."
-        )
+        minimum_errors.append(f"Too few rows: found {len(df)}, require at least {required_rows}.")
     if check_class_counts:
         for label in (0, 1):
             count = class_counts.get(label, 0)
@@ -248,9 +240,7 @@ def build_schema(reference: pd.DataFrame) -> DataFrameSchema:
             )
         else:
             categories = (
-                reference[column].dropna().unique().tolist()
-                if column in reference.columns
-                else []
+                reference[column].dropna().unique().tolist() if column in reference.columns else []
             )
             columns[column] = Column(
                 str,

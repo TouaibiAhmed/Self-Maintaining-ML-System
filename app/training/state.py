@@ -87,11 +87,13 @@ def transition_retraining_run(
     details: dict[str, Any] | None = None,
 ) -> None:
     """Atomically append a state transition to the run's audit history."""
-    row = connection.execute(
-        select(RetrainingRun.__table__)
-        .where(RetrainingRun.run_id == run_id)
-        .with_for_update()
-    ).mappings().one()
+    row = (
+        connection.execute(
+            select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id).with_for_update()
+        )
+        .mappings()
+        .one()
+    )
     try:
         current_state = RetrainingState(row["state"])
     except ValueError as exc:

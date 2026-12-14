@@ -303,9 +303,7 @@ def download_registered_model(
         return version_dir, dict(registered_version.tags)
 
     version_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(prefix=f".{version}.", dir=version_dir.parent)
-    )
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=version_dir.parent))
     try:
         model = mlflow.sklearn.load_model(
             model_uri=f"models:/{runtime_settings.model_name}/{version}"
@@ -351,9 +349,7 @@ def find_registry_version_for_candidate(
     settings: MlflowTrackingSettings,
 ) -> str | None:
     """Resolve a local artifact version to its registered MLflow version."""
-    versions = _client(settings).search_model_versions(
-        f"name='{settings.model_name}'"
-    )
+    versions = _client(settings).search_model_versions(f"name='{settings.model_name}'")
     matching = [
         version
         for version in versions

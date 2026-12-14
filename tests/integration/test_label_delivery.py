@@ -223,9 +223,7 @@ def test_recent_window_rejects_invalid_arguments(connection) -> None:
         get_recent_window(connection, since=datetime(2100, 1, 1))
 
 
-def test_labeled_events_stats_and_metrics_use_only_labeled_rows(
-    connection, tmp_path: Path
-) -> None:
+def test_labeled_events_stats_and_metrics_use_only_labeled_rows(connection, tmp_path: Path) -> None:
     pending = tmp_path / "pending_labels.csv"
     ids = [_add_event(connection, minutes, predicted_class=1) for minutes in (0, 1, 2, 3)]
     append_pending_label(ids[0], 1, path=pending)

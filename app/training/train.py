@@ -203,9 +203,7 @@ def _train_candidate_worker(
     base = _candidate_training_frame(pd.read_parquet(base_path))
     combined = pd.concat([base, snapshot], ignore_index=True)
     numeric_columns = [
-        column
-        for column, dtype in EXPECTED_FEATURE_DTYPES.items()
-        if dtype != "object"
+        column for column, dtype in EXPECTED_FEATURE_DTYPES.items() if dtype != "object"
     ]
     categorical_columns = [
         column for column in EXPECTED_FEATURE_COLUMNS if column not in numeric_columns
@@ -347,9 +345,7 @@ def train_candidate(
                 if process.is_alive():
                     process.kill()
                     process.join()
-                raise TimeoutError(
-                    f"Candidate training exceeded {timeout_seconds} seconds."
-                )
+                raise TimeoutError(f"Candidate training exceeded {timeout_seconds} seconds.")
             if process.exitcode != 0:
                 raise RuntimeError(
                     f"Candidate training subprocess failed with exit code {process.exitcode}."
@@ -365,9 +361,7 @@ def train_candidate(
             name for name in required_files if not (staging_dir / name).is_file()
         )
         if missing_files:
-            raise RuntimeError(
-                f"Candidate artifact is incomplete: {', '.join(missing_files)}."
-            )
+            raise RuntimeError(f"Candidate artifact is incomplete: {', '.join(missing_files)}.")
         if final_dir.exists():
             raise FileExistsError(f"Candidate version already exists: {final_dir}")
         os.replace(staging_dir, final_dir)
@@ -402,9 +396,7 @@ def train(
         "row_count": len(cleaned),
         "columns": list(cleaned.columns),
         "missing_counts": {
-            column: int(count)
-            for column, count in cleaned.isna().sum().items()
-            if count
+            column: int(count) for column, count in cleaned.isna().sum().items() if count
         },
         "churn_class_counts": {
             str(label): int(count)

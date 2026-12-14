@@ -139,17 +139,16 @@ def apply_gates(
             data_report is not None and not errors,
             {"errors": errors, "row_count": data_report.row_count if data_report else None},
             "required columns/types/ranges valid; no missing values or duplicate IDs",
-            "Input validation passed." if data_report is not None and not errors else (
-                "; ".join(errors) or "No validation report."
-            ),
+            "Input validation passed."
+            if data_report is not None and not errors
+            else ("; ".join(errors) or "No validation report."),
         )
     ]
 
     class_counts = data_report.class_counts if data_report is not None else {}
     row_count = data_report.row_count if data_report is not None else 0
-    minimum_passed = (
-        row_count >= policy.min_new_labels
-        and all(class_counts.get(label, 0) >= policy.min_per_class for label in (0, 1))
+    minimum_passed = row_count >= policy.min_new_labels and all(
+        class_counts.get(label, 0) >= policy.min_per_class for label in (0, 1)
     )
     gates.append(
         _gate(
@@ -198,8 +197,7 @@ def apply_gates(
             difference = float(candidate_f1 - champion_f1)
             margin_path = difference >= policy.gate_f1_margin
             noninferiority_path = (
-                difference >= -policy.gate_noninferiority_tol
-                and candidate_recall > champion_recall
+                difference >= -policy.gate_noninferiority_tol and candidate_recall > champion_recall
             )
             interval_passed = float(high) >= 0
             primary_passed = (margin_path or noninferiority_path) and interval_passed
@@ -231,9 +229,7 @@ def apply_gates(
     )
 
     candidate_recall = (
-        candidate_metrics.get("recall")
-        if isinstance(candidate_metrics, Mapping)
-        else None
+        candidate_metrics.get("recall") if isinstance(candidate_metrics, Mapping) else None
     )
     recall_passed = isinstance(candidate_recall, int | float) and (
         candidate_recall >= policy.gate_recall_floor
@@ -324,9 +320,7 @@ def apply_gates(
         metadata_errors.append("Candidate dataset hash is missing or does not match the snapshot.")
     if not isinstance(metadata.get("git_commit"), str) or not metadata.get("git_commit"):
         metadata_errors.append("Candidate git commit is missing.")
-    if not isinstance(metadata.get("python_version"), str) or not metadata.get(
-        "python_version"
-    ):
+    if not isinstance(metadata.get("python_version"), str) or not metadata.get("python_version"):
         metadata_errors.append("Candidate Python version is missing.")
     libraries = metadata.get("library_versions")
     if not isinstance(libraries, Mapping) or any(
@@ -460,9 +454,13 @@ def promote(
                 text("SELECT pg_advisory_xact_lock(:lock_id)"),
                 {"lock_id": _PROMOTION_LOCK_ID},
             )
-            existing = connection.execute(
-                select(PromotionEvent.__table__).where(PromotionEvent.run_id == run_id)
-            ).mappings().first()
+            existing = (
+                connection.execute(
+                    select(PromotionEvent.__table__).where(PromotionEvent.run_id == run_id)
+                )
+                .mappings()
+                .first()
+            )
             if existing is not None:
                 if existing["candidate_version"] != candidate_version:
                     raise ValueError(
@@ -471,9 +469,7 @@ def promote(
                 active = _read_pointer(pointer_path)
                 if existing["decision"] == "promoted":
                     if active is None or active["version"] != candidate_version:
-                        raise RuntimeError(
-                            "Promotion record and local champion pointer disagree."
-                        )
+                        raise RuntimeError("Promotion record and local champion pointer disagree.")
                     if registration is None:
                         raise ValueError(
                             "A registered MLflow model version is required to reconcile promotion."
@@ -490,9 +486,7 @@ def promote(
 
             if decision == "promoted":
                 if registration is None:
-                    raise ValueError(
-                        "A registered MLflow model version is required for promotion."
-                    )
+                    raise ValueError("A registered MLflow model version is required for promotion.")
                 candidate_dir = root / candidate_version
                 if not candidate_dir.is_dir():
                     raise FileNotFoundError(f"Candidate artifact is missing: {candidate_dir}")
@@ -509,10 +503,9 @@ def promote(
                     ):
                         _atomic_write(
                             pointer_path,
-                            (
-                                json.dumps(orphaned_previous, indent=2, sort_keys=True)
-                                + "\n"
-                            ).encode("utf-8"),
+                            (json.dumps(orphaned_previous, indent=2, sort_keys=True) + "\n").encode(
+                                "utf-8"
+                            ),
                         )
                         current = orphaned_previous
                 if current["version"] != champion_version:
@@ -530,9 +523,7 @@ def promote(
                 backups = {
                     pointer_path: pointer_path.read_bytes() if pointer_path.exists() else None,
                     last_known_good_path: (
-                        last_known_good_path.read_bytes()
-                        if last_known_good_path.exists()
-                        else None
+                        last_known_good_path.read_bytes() if last_known_good_path.exists() else None
                     ),
                 }
                 if had_lkg_artifact:
@@ -602,9 +593,7 @@ def promote(
             try:
                 with db_engine.begin() as connection:
                     connection.execute(
-                        PromotionEvent.__table__.delete().where(
-                            PromotionEvent.run_id == run_id
-                        )
+                        PromotionEvent.__table__.delete().where(PromotionEvent.run_id == run_id)
                     )
             except Exception:
                 logger.exception("Could not remove the incomplete promotion event.")
@@ -704,23 +693,21 @@ def rollback_promotion(
             current = _read_pointer(champion_path)
             if current is None or current["version"] != candidate_version:
                 raise RuntimeError("Champion pointer changed; refusing unsafe rollback.")
-            event = connection.execute(
-                select(PromotionEvent.__table__)
-                .where(PromotionEvent.run_id == run_id)
-                .with_for_update()
-            ).mappings().one()
-            if (
-                event["decision"] == "ROLLBACK"
-                and event["candidate_version"] == candidate_version
-            ):
+            event = (
+                connection.execute(
+                    select(PromotionEvent.__table__)
+                    .where(PromotionEvent.run_id == run_id)
+                    .with_for_update()
+                )
+                .mappings()
+                .one()
+            )
+            if event["decision"] == "ROLLBACK" and event["candidate_version"] == candidate_version:
                 restored = _read_pointer(last_known_good_path)
                 if restored is None:
                     raise FileNotFoundError("Cannot repeat rollback without last_known_good.json.")
                 return restored["version"]
-            if (
-                event["decision"] != "promoted"
-                or event["candidate_version"] != candidate_version
-            ):
+            if event["decision"] != "promoted" or event["candidate_version"] != candidate_version:
                 raise ValueError("Promotion event does not match the candidate being rolled back.")
             previous_pointer = champion_path.read_bytes()
             previous = _read_pointer(last_known_good_path)
@@ -812,15 +799,19 @@ def rollback(
     owns_engine = engine is None
     try:
         with db_engine.connect() as connection:
-            event = connection.execute(
-                select(PromotionEvent.__table__)
-                .where(
-                    PromotionEvent.candidate_version == current["version"],
-                    PromotionEvent.decision == "promoted",
+            event = (
+                connection.execute(
+                    select(PromotionEvent.__table__)
+                    .where(
+                        PromotionEvent.candidate_version == current["version"],
+                        PromotionEvent.decision == "promoted",
+                    )
+                    .order_by(PromotionEvent.created_at.desc())
+                    .limit(1)
                 )
-                .order_by(PromotionEvent.created_at.desc())
-                .limit(1)
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
     finally:
         if owns_engine:
             db_engine.dispose()

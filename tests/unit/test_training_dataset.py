@@ -86,9 +86,9 @@ def test_split_time_aware_reserves_newest_rows_for_holdout(
 
     assert len(split.new_training_part) == 210
     assert len(split.evaluation_holdout) == 90
-    assert split.new_training_part["event_time"].max() < split.evaluation_holdout[
-        "event_time"
-    ].min()
+    assert (
+        split.new_training_part["event_time"].max() < split.evaluation_holdout["event_time"].min()
+    )
     assert split.evaluation_holdout["event_time"].max() == labeled_frame["event_time"].max()
 
 
@@ -123,9 +123,7 @@ def test_snapshot_is_order_independent_and_rejects_empty_data(
     labeled_frame: pd.DataFrame, tmp_path: Path
 ) -> None:
     first = create_snapshot(labeled_frame, tmp_path / "first")
-    shuffled = create_snapshot(
-        labeled_frame.sample(frac=1, random_state=17), tmp_path / "second"
-    )
+    shuffled = create_snapshot(labeled_frame.sample(frac=1, random_state=17), tmp_path / "second")
 
     assert first.sha256 == shuffled.sha256
     with pytest.raises(ValueError, match="empty dataset"):

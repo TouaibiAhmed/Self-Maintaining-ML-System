@@ -54,6 +54,7 @@ def test_failed_registry_load_keeps_active_model(
     model_ref = ModelStoreRef(active)  # type: ignore[arg-type]
     monkeypatch.setattr(api_main, "get_champion_alias_version", lambda *_: "2")
     if failure == "broken_artifact":
+
         def broken_artifact(*_args: Any, **_kwargs: Any) -> ModelStore:
             raise FileNotFoundError("broken model artifact")
 
@@ -100,9 +101,7 @@ def test_valid_registry_model_is_swapped_after_dependency_checks(
     monkeypatch.setattr(api_main, "smoke_test_model", lambda *_: None)
     monkeypatch.setattr(api_main, "_check_serving_dependencies", lambda *_: None)
     monkeypatch.setattr(api_main, "_approved_promotion_run_id", lambda *_: None)
-    application = SimpleNamespace(
-        state=SimpleNamespace(model_ref=model_ref, db_engine=object())
-    )
+    application = SimpleNamespace(state=SimpleNamespace(model_ref=model_ref, db_engine=object()))
 
     asyncio.run(api_main._refresh_model_once(application, _settings(tmp_path)))
 

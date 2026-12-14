@@ -1,5 +1,52 @@
 # Architecture
 
+## Components, topology, and data flow
+
+The `core` Docker Compose profile contains PostgreSQL 16, the one-shot Alembic
+migration service, MLflow, one-shot baseline initialization, and the FastAPI
+service. The `full` profile adds the monitor, Prometheus, Grafana, Alertmanager,
+the alert receiver, and Airflow. Published ports are bound to `127.0.0.1`;
+PostgreSQL and MLflow use named volumes, as do the monitoring services and
+model artifacts.
+
+Startup dependencies are health-gated: PostgreSQL must be healthy before
+migrations; migrations must complete before MLflow and initialization; MLflow
+must be healthy before baseline initialization; and initialization must
+complete before the API starts. The full-profile services depend on the API and
+their required observability or database services being healthy. Prometheus
+scrapes the API and monitoring job by their Compose service names.
+
+The simulator sends validated feature rows to `POST /predict`. The API returns
+the prediction and attempts to persist the features, prediction, model version,
+request ID, and latency in PostgreSQL. The simulator separately records
+delayed labels keyed by `prediction_id`; the delivery script joins those labels
+to prediction events and stores them in `outcome_labels`. Monitoring reads the
+recent prediction window and computes drift and labeled performance, while
+retraining uses eligible labeled events and a time-aware holdout.
+
+## Retraining state machine and failure handling
+
+Every transition is persisted in the corresponding `retraining_runs` row. The
+state names are `IDLE`, `DATA_CHECK`, `REJECTED_DATA`, `TRAINING`,
+`FAILED_TRAINING`, `EVALUATION`, `REJECTED_QUALITY`,
+`REGISTERED_CANDIDATE`, `REJECTED_ARTIFACT`, `PROMOTION`,
+`SERVING_SMOKE_TEST`, `ROLLBACK`, and `SUCCEEDED`.
+
+The normal path is data check, training, paired evaluation, artifact and
+quality checks, candidate registration, promotion, and the serving smoke test.
+Invalid data terminates as `REJECTED_DATA`; training exceptions terminate as
+`FAILED_TRAINING`; failed quality or artifact evidence rejects the candidate.
+An exception or rejection before promotion leaves the champion unchanged. If
+the post-promotion smoke test fails, the previous alias and last-known-good
+artifact are restored and the run is recorded as `ROLLBACK`.
+
+Candidates are compared with the champion on the same holdout rows. Promotion
+requires every configured gate, including sufficient labeled data, primary
+metric evidence, recall, Contract-segment safety, artifact loading, and
+reproducibility metadata. Missing or inconclusive evidence is a rejection.
+Registration alone does not change the MLflow champion alias or the model
+served by the API.
+
 ## Prediction event persistence
 
 After FastAPI validates a `CustomerFeatures` request and the loaded `ModelStore`
@@ -138,3 +185,11 @@ label delay and the age of the latest label (`get_label_stats`). Coverage is
 `predicted_class` against `observed_label` on labeled rows only, and always
 reports `sample_count`. Below `MIN_LABELS` (default 100) the status is
 `"unknown"` and precision, recall and F1 are `None`, never 0.
+
+## Continuous integration
+
+The GitHub Actions workflow runs on pushes and pull requests using Python 3.11
+and pinned dependencies. It starts PostgreSQL 16, applies migrations, runs
+Ruff lint and format checks, and executes unit and integration tests against
+deterministic synthetic test data. It builds the application Docker image but
+does not publish images, deploy services, or run model initialization.

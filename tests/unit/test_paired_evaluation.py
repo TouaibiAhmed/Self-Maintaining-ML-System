@@ -59,10 +59,13 @@ def test_evaluate_models_scores_both_versions_on_same_labeled_holdout() -> None:
     assert result["candidate"]["f1"] == 1.0
     assert result["candidate"]["roc_auc"] == 1.0
     assert set(result["segment_f1"]["candidate"]) == {"Month-to-month", "One year"}
-    assert result["bootstrap_ci"] == evaluate_models(
-        _ProbabilityModel(perfect=False, model_version="champion-v1"),
-        _ProbabilityModel(perfect=True, model_version="candidate-v2"),
-        _holdout(),
-        bootstrap_n=25,
-        seed=42,
-    )["bootstrap_ci"]
+    assert (
+        result["bootstrap_ci"]
+        == evaluate_models(
+            _ProbabilityModel(perfect=False, model_version="champion-v1"),
+            _ProbabilityModel(perfect=True, model_version="candidate-v2"),
+            _holdout(),
+            bootstrap_n=25,
+            seed=42,
+        )["bootstrap_ci"]
+    )

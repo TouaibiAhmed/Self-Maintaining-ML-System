@@ -75,14 +75,18 @@ def test_prediction_creates_traceable_event(transactional_client) -> None:
 
     assert response.status_code == 200
     prediction_id = response.json()["prediction_id"]
-    row = connection.execute(
-        text(
-            "SELECT prediction_id, feature_payload, predicted_class, "
-            "predicted_probability, model_version, request_id, latency_ms "
-            "FROM prediction_events WHERE prediction_id = CAST(:prediction_id AS UUID)"
-        ),
-        {"prediction_id": prediction_id},
-    ).mappings().all()
+    row = (
+        connection.execute(
+            text(
+                "SELECT prediction_id, feature_payload, predicted_class, "
+                "predicted_probability, model_version, request_id, latency_ms "
+                "FROM prediction_events WHERE prediction_id = CAST(:prediction_id AS UUID)"
+            ),
+            {"prediction_id": prediction_id},
+        )
+        .mappings()
+        .all()
+    )
     assert len(row) == 1
     assert str(row[0]["prediction_id"]) == prediction_id
     assert row[0]["feature_payload"]["gender"] == "Female"

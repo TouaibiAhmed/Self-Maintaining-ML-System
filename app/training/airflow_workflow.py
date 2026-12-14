@@ -101,9 +101,7 @@ def build_runtime(
     runtime_settings = settings or Settings(
         _env_file=None,
         model_dir=root / champion,
-        last_known_good_dir=Path(
-            os.getenv("LAST_KNOWN_GOOD_DIR", str(root / "last_known_good"))
-        ),
+        last_known_good_dir=Path(os.getenv("LAST_KNOWN_GOOD_DIR", str(root / "last_known_good"))),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         max_body_bytes=int(os.getenv("MAX_BODY_BYTES", "1048576")),
         database_url=database_url,
@@ -111,24 +109,16 @@ def build_runtime(
     workflow_config = AirflowWorkflowConfig(
         settings=runtime_settings,
         artifacts_dir=root,
-        snapshot_root=Path(
-            snapshot_root
-            or os.getenv("SNAPSHOT_ROOT", "data/processed/snapshots")
-        ),
+        snapshot_root=Path(snapshot_root or os.getenv("SNAPSHOT_ROOT", "data/processed/snapshots")),
         base_train_path=Path(
-            base_train_path
-            or os.getenv("BASE_TRAIN_PATH", "data/reference/reference.parquet")
+            base_train_path or os.getenv("BASE_TRAIN_PATH", "data/reference/reference.parquet")
         ),
         seed=int(os.getenv("RETRAIN_SEED", "42")),
         training_timeout_seconds=int(os.getenv("TRAINING_TIMEOUT_SECONDS", "900")),
         mlflow_settings=MlflowTrackingSettings(
             _env_file=None,
-            mlflow_tracking_uri=os.getenv(
-                "MLFLOW_TRACKING_URI", "http://mlflow:5000"
-            ),
-            mlflow_experiment_name=os.getenv(
-                "MLFLOW_EXPERIMENT_NAME", "customer-churn"
-            ),
+            mlflow_tracking_uri=os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000"),
+            mlflow_experiment_name=os.getenv("MLFLOW_EXPERIMENT_NAME", "customer-churn"),
             model_name=os.getenv("MODEL_NAME", "churn-model"),
             model_alias=os.getenv("MODEL_ALIAS", "champion"),
         ),
@@ -202,9 +192,7 @@ def is_transient_error(error: BaseException) -> bool:
             return True
         if isinstance(current, (OperationalError, InterfaceError)):
             original = current.orig
-            sqlstate = getattr(original, "sqlstate", None) or getattr(
-                original, "pgcode", None
-            )
+            sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
             if isinstance(sqlstate, str) and sqlstate.startswith("08"):
                 return True
             message = str(original).lower()
@@ -297,11 +285,15 @@ def _persist_step(
     ended_at: datetime | None = None,
 ) -> None:
     with engine.begin() as connection:
-        row = connection.execute(
-            select(RetrainingRun.__table__)
-            .where(RetrainingRun.run_id == run_id)
-            .with_for_update()
-        ).mappings().one()
+        row = (
+            connection.execute(
+                select(RetrainingRun.__table__)
+                .where(RetrainingRun.run_id == run_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one()
+        )
         current_details = dict(row["details"] or {})
         airflow_details = dict(current_details.get("airflow", {}))
         airflow_details[step] = dict(value)
@@ -321,9 +313,7 @@ def _persist_step(
         if ended_at is not None:
             values["ended_at"] = ended_at
         connection.execute(
-            RetrainingRun.__table__.update()
-            .where(RetrainingRun.run_id == run_id)
-            .values(**values)
+            RetrainingRun.__table__.update().where(RetrainingRun.run_id == run_id).values(**values)
         )
 
 
@@ -359,9 +349,8 @@ def _previous_run_time(engine: Engine, run_id: UUID) -> datetime | None:
 
 
 def _labeled_counts(engine: Engine, previous_run_time: datetime | None) -> tuple[int, int]:
-    statement = (
-        select(func.count(OutcomeLabel.prediction_id))
-        .join(PredictionEvent, PredictionEvent.prediction_id == OutcomeLabel.prediction_id)
+    statement = select(func.count(OutcomeLabel.prediction_id)).join(
+        PredictionEvent, PredictionEvent.prediction_id == OutcomeLabel.prediction_id
     )
     with engine.connect() as connection:
         total = connection.execute(statement).scalar_one()
@@ -381,10 +370,14 @@ def check_trigger_and_cooldown(
     config: AirflowWorkflowConfig | None = None,
 ) -> bool:
     """Persist trigger evidence and return whether downstream tasks should execute."""
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -410,10 +403,8 @@ def check_trigger_and_cooldown(
             previous_run_time = _previous_run_time(db_engine, run_id)
             total_labeled, new_labeled = _labeled_counts(db_engine, previous_run_time)
             now = datetime.now(timezone.utc)
-            cooldown_active = (
-                previous_run_time is not None
-                and now - previous_run_time
-                < timedelta(hours=runtime.settings.cooldown_hours)
+            cooldown_active = previous_run_time is not None and now - previous_run_time < timedelta(
+                hours=runtime.settings.cooldown_hours
             )
             alertname = conf.get("alertname")
             alert_status = conf.get("alert_status")
@@ -516,10 +507,14 @@ def fetch_eligible_labeled_data_task(
 ) -> dict[str, Any]:
     """Persist labeled input to a shared Parquet file and return only its path."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -551,10 +546,14 @@ def validate_data_task(
 ) -> dict[str, Any]:
     """Validate labels, persist the report, and fail without retry on rejection."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -631,10 +630,14 @@ def create_dataset_snapshot_task(
 ) -> dict[str, Any]:
     """Create or reuse an immutable content-addressed labeled-data snapshot."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -677,10 +680,14 @@ def train_candidate_task(
 ) -> dict[str, Any]:
     """Train once per run using a deterministic candidate version."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -695,9 +702,7 @@ def train_candidate_task(
         frame = pd.read_parquet(snapshot["data_path"])
         train_part, _ = split_time_aware(frame)
         if not runtime.base_train_path.is_file():
-            raise FileNotFoundError(
-                f"Base training data is missing: {runtime.base_train_path}"
-            )
+            raise FileNotFoundError(f"Base training data is missing: {runtime.base_train_path}")
         base_train = pd.read_parquet(runtime.base_train_path)
         _transition(db_engine, run_id, RetrainingState.TRAINING)
         version = f"airflow-{run_id}"
@@ -737,10 +742,14 @@ def evaluate_candidate_task(
 ) -> dict[str, Any]:
     """Evaluate the champion and candidate on the same newest 30% holdout."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -781,10 +790,14 @@ def apply_quality_gates_task(
 ) -> dict[str, Any]:
     """Apply every quality gate and persist an explicit approval decision."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -835,10 +848,14 @@ def register_candidate_task(
 ) -> dict[str, Any]:
     """Register a candidate once, recording rejected candidates without promotion."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -950,10 +967,14 @@ def promote_if_approved_task(
 ) -> dict[str, Any]:
     """Promote an approved candidate once; rejected candidates leave the pointer alone."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -1002,10 +1023,14 @@ def smoke_test_serving_task(
 ) -> dict[str, Any]:
     """Smoke-test a promoted artifact and roll back if it cannot serve safely."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -1055,10 +1080,14 @@ def record_result_and_notify_task(
 ) -> dict[str, Any]:
     """Persist the terminal outcome and emit a concise structured notification."""
     run_context = _context_data(context)
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
@@ -1113,10 +1142,14 @@ def record_failure(
     config: AirflowWorkflowConfig | None = None,
 ) -> None:
     """Failure callback records the error and rolls back only completed promotions."""
-    runtime, db_engine, owns_engine = build_runtime(engine=engine) if config is None else (
-        config,
-        engine,
-        False,
+    runtime, db_engine, owns_engine = (
+        build_runtime(engine=engine)
+        if config is None
+        else (
+            config,
+            engine,
+            False,
+        )
     )
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")

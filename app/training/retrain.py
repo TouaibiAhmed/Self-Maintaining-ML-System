@@ -102,12 +102,16 @@ def _release_lock(connection: Connection) -> None:
 
 
 def _latest_run(connection: Connection) -> Mapping[str, Any] | None:
-    return connection.execute(
-        select(RetrainingRun.__table__)
-        .where(RetrainingRun.state != RetrainingState.IDLE.value)
-        .order_by(RetrainingRun.started_at.desc())
-        .limit(1)
-    ).mappings().first()
+    return (
+        connection.execute(
+            select(RetrainingRun.__table__)
+            .where(RetrainingRun.state != RetrainingState.IDLE.value)
+            .order_by(RetrainingRun.started_at.desc())
+            .limit(1)
+        )
+        .mappings()
+        .first()
+    )
 
 
 def cooldown_active(previous_start: datetime, now: datetime, hours: int) -> bool:
@@ -228,8 +232,7 @@ def evaluate_quality_gates(
     f1_difference = candidate_f1 - champion_f1
     improved_by_margin = f1_difference >= settings.gate_f1_margin
     noninferior_with_recall_gain = (
-        f1_difference >= -settings.gate_noninferiority_tol
-        and candidate_recall > champion_recall
+        f1_difference >= -settings.gate_noninferiority_tol and candidate_recall > champion_recall
     )
 
     rng = np.random.default_rng(seed)
@@ -367,10 +370,7 @@ def _write_model_dir(env_path: Path, expected_current: Path, candidate: Path) ->
         )
         if is_model_dir:
             configured = stripped.partition("=")[2].split("#", 1)[0].strip()
-            if (
-                configured
-                and _model_dir_value(configured, env_path) != expected_current.resolve()
-            ):
+            if configured and _model_dir_value(configured, env_path) != expected_current.resolve():
                 raise RuntimeError("MODEL_DIR changed during retraining; refusing promotion.")
             lines[index] = f"MODEL_DIR={candidate_value}"
             found = True
@@ -409,9 +409,13 @@ def _finish_run(
     candidate_version: str | None = None,
 ) -> None:
     with engine.begin() as connection:
-        run = connection.execute(
-            select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-        ).mappings().one()
+        run = (
+            connection.execute(
+                select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
+            )
+            .mappings()
+            .one()
+        )
         connection.execute(
             update(RetrainingRun)
             .where(RetrainingRun.run_id == run_id)
@@ -473,9 +477,13 @@ def _save_decision(
                 ci_high=bootstrap["ci_high"],
             )
         )
-        run = connection.execute(
-            select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-        ).mappings().one()
+        run = (
+            connection.execute(
+                select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
+            )
+            .mappings()
+            .one()
+        )
         connection.execute(
             update(RetrainingRun)
             .where(RetrainingRun.run_id == run_id)
@@ -510,12 +518,8 @@ def _run_locked(
     with engine.begin() as connection:
         previous_run = _latest_run(connection)
         if previous_run is not None:
-            cooldown_ends = previous_run["started_at"] + timedelta(
-                hours=settings.cooldown_hours
-            )
-            if cooldown_active(
-                previous_run["started_at"], now, settings.cooldown_hours
-            ):
+            cooldown_ends = previous_run["started_at"] + timedelta(hours=settings.cooldown_hours)
+            if cooldown_active(previous_run["started_at"], now, settings.cooldown_hours):
                 reason = (
                     f"Cooldown active until {cooldown_ends.isoformat()}; "
                     f"{settings.cooldown_hours} hours are required between runs."
@@ -583,9 +587,7 @@ def _run_locked(
                 },
             }
         )
-        all_report = validate_training_frame(
-            all_events, {"min_new_labels": 1, "min_per_class": 1}
-        )
+        all_report = validate_training_frame(all_events, {"min_new_labels": 1, "min_per_class": 1})
         new_report = validate_training_frame(new_events, settings)
         validation_errors = [*all_report.errors, *new_report.errors]
         if validation_errors:
@@ -621,9 +623,7 @@ def _run_locked(
 
         labeled = _labeled_frame(all_events)
         new_counts = (
-            new_events["observed_label"].value_counts().to_dict()
-            if not new_events.empty
-            else {}
+            new_events["observed_label"].value_counts().to_dict() if not new_events.empty else {}
         )
         minimum_gates = _minimum_data_gates(
             len(new_events),
@@ -665,9 +665,13 @@ def _run_locked(
         dataset_version = snapshot.dataset_version
         failure_details["dataset_version"] = dataset_version
         with engine.begin() as connection:
-            run_row = connection.execute(
-                select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-            ).mappings().one()
+            run_row = (
+                connection.execute(
+                    select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
+                )
+                .mappings()
+                .one()
+            )
             connection.execute(
                 update(RetrainingRun)
                 .where(RetrainingRun.run_id == run_id)
@@ -689,9 +693,7 @@ def _run_locked(
         training_partition = _labeled_frame(temporal_split.new_training_part).drop(
             columns=["customerID"]
         )
-        test_frame = _labeled_frame(temporal_split.evaluation_holdout).drop(
-            columns=["customerID"]
-        )
+        test_frame = _labeled_frame(temporal_split.evaluation_holdout).drop(columns=["customerID"])
         train_frame, validation_frame = train_test_split(
             training_partition,
             test_size=0.15 / 0.70,
@@ -727,21 +729,15 @@ def _run_locked(
         persist_state_transition(engine, run_id, RetrainingState.EVALUATION)
 
         champion = ModelStore(settings.model_dir)
-        candidate_version = (
-            f"{now.strftime('%Y%m%dT%H%M%SZ')}-{str(run_id).split('-')[0]}"
-        )
+        candidate_version = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{str(run_id).split('-')[0]}"
         test_features = test_frame[EXPECTED_FEATURE_COLUMNS]
         y_test = test_frame["Churn"].to_numpy(dtype=np.int64)
         candidate_probabilities = pipeline.predict_proba(test_features)[:, 1]
         champion_probabilities = champion.active_model.predict_proba(test_features)[:, 1]
         candidate_metrics = _metrics(test_frame["Churn"], candidate_probabilities, threshold)
-        champion_metrics = _metrics(
-            test_frame["Churn"], champion_probabilities, champion.threshold
-        )
+        champion_metrics = _metrics(test_frame["Churn"], champion_probabilities, champion.threshold)
         candidate_predictions = (candidate_probabilities >= threshold).astype(np.int64)
-        champion_predictions = (
-            champion_probabilities >= champion.threshold
-        ).astype(np.int64)
+        champion_predictions = (champion_probabilities >= champion.threshold).astype(np.int64)
         gates = evaluate_quality_gates(
             y_test,
             champion_predictions,
@@ -751,9 +747,7 @@ def _run_locked(
             seed=config.seed + 1,
         )
         gates["minimum_data"] = minimum_gates
-        gates["passed"] = gates["passed"] and all(
-            gate["passed"] for gate in minimum_gates.values()
-        )
+        gates["passed"] = gates["passed"] and all(gate["passed"] for gate in minimum_gates.values())
 
         split_sizes = {
             "train": len(train_frame),
@@ -875,9 +869,7 @@ def _run_locked(
         persist_state_transition(engine, run_id, RetrainingState.REGISTERED_CANDIDATE)
         persist_state_transition(engine, run_id, RetrainingState.PROMOTION)
         promotion_previous_env = (
-            config.env_path.read_text(encoding="utf-8")
-            if config.env_path.exists()
-            else ""
+            config.env_path.read_text(encoding="utf-8") if config.env_path.exists() else ""
         )
         promotion_previous_env = _write_model_dir(
             config.env_path, settings.model_dir, candidate_path

@@ -583,9 +583,7 @@ def _finish_run(
         if failure_reason is not None:
             values["failure_reason"] = failure_reason
         connection.execute(
-            RetrainingRun.__table__.update()
-            .where(RetrainingRun.run_id == run_id)
-            .values(**values)
+            RetrainingRun.__table__.update().where(RetrainingRun.run_id == run_id).values(**values)
         )
 
 

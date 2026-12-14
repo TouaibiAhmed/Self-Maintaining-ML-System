@@ -24,9 +24,7 @@ def test_state_transitions_are_persisted_and_invalid_edges_rejected() -> None:
             dataset_version="pending",
             started_at=now,
             details={
-                "state_history": [
-                    {"state": RetrainingState.IDLE.value, "at": now.isoformat()}
-                ]
+                "state_history": [{"state": RetrainingState.IDLE.value, "at": now.isoformat()}]
             },
         )
     )
@@ -48,9 +46,13 @@ def test_state_transitions_are_persisted_and_invalid_edges_rejected() -> None:
                 at=now,
                 details={"last_transition": state.value},
             )
-        row = connection.execute(
-            select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-        ).mappings().one()
+        row = (
+            connection.execute(
+                select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
+            )
+            .mappings()
+            .one()
+        )
 
         assert row["state"] == RetrainingState.SUCCEEDED.value
         assert [entry["state"] for entry in row["details"]["state_history"]] == [

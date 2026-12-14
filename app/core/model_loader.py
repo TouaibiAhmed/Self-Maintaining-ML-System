@@ -114,9 +114,7 @@ class ModelStore:
         columns = schema.get("columns")
         dtypes = schema.get("dtypes")
         if columns != EXPECTED_FEATURE_COLUMNS or dtypes != EXPECTED_FEATURE_DTYPES:
-            raise ValueError(
-                "Model feature schema does not match the API feature contract"
-            )
+            raise ValueError("Model feature schema does not match the API feature contract")
         return joblib.load(model_path)
 
     def _schema_hash(self) -> str:

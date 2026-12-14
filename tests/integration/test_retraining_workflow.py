@@ -170,9 +170,7 @@ def _cleanup(run_ids: list[uuid.UUID]) -> None:
         connection.execute(
             delete(PromotionEvent.__table__).where(PromotionEvent.run_id.in_(run_ids))
         )
-        connection.execute(
-            delete(RetrainingRun.__table__).where(RetrainingRun.run_id.in_(run_ids))
-        )
+        connection.execute(delete(RetrainingRun.__table__).where(RetrainingRun.run_id.in_(run_ids)))
 
 
 def _candidate_trainer(artifacts_dir: Path):
@@ -487,9 +485,13 @@ def test_cooldown_creates_a_skip_run() -> None:
         )
         assert skipped is True
         with engine.connect() as connection:
-            run = connection.execute(
-                select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
-            ).mappings().one()
+            run = (
+                connection.execute(
+                    select(RetrainingRun.__table__).where(RetrainingRun.run_id == run_id)
+                )
+                .mappings()
+                .one()
+            )
         assert run["state"] == RetrainingState.IDLE.value
         assert run["details"]["cooldown_skipped"] is True
     finally:
@@ -671,9 +673,12 @@ def test_rollback_restores_last_known_good_artifact_and_alias(
 
         assert restored == champion_path.name
         assert active_alias["version"] == "1"
-        assert json.loads(
-            (config.artifacts_dir / "champion.json").read_text(encoding="utf-8")
-        )["version"] == champion_path.name
+        assert (
+            json.loads((config.artifacts_dir / "champion.json").read_text(encoding="utf-8"))[
+                "version"
+            ]
+            == champion_path.name
+        )
         assert (config.artifacts_dir / champion_path.name / "model.joblib").is_file()
         with engine.connect() as connection:
             decision = connection.execute(

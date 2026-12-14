@@ -81,8 +81,10 @@ def _insert_for_dialect(session: Session, values: dict[str, Any]):
         insert = sqlite_insert
     else:
         raise RuntimeError(f"Unsupported alert database dialect: {dialect}")
-    return insert(AlertEvent).values(**values).on_conflict_do_nothing(
-        index_elements=[AlertEvent.fingerprint, AlertEvent.starts_at]
+    return (
+        insert(AlertEvent)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=[AlertEvent.fingerprint, AlertEvent.starts_at])
     )
 
 
@@ -170,9 +172,7 @@ def deliver_alert_event(
 ) -> bool:
     """Attempt delivery once and persist bounded retry state for transient failures."""
     attempts_limit = max_attempts or int(os.getenv("AIRFLOW_DELIVERY_MAX_ATTEMPTS", "8"))
-    base_delay = base_delay_seconds or int(
-        os.getenv("AIRFLOW_DELIVERY_BASE_DELAY_SECONDS", "5")
-    )
+    base_delay = base_delay_seconds or int(os.getenv("AIRFLOW_DELIVERY_BASE_DELAY_SECONDS", "5"))
     session: Session = session_factory()
     try:
         event = session.get(AlertEvent, event_id)
@@ -214,9 +214,7 @@ def deliver_alert_event(
                     base_delay * 2 ** (event.delivery_attempts - 1),
                     MAX_RETRY_DELAY_SECONDS,
                 )
-                event.next_delivery_at = datetime.now(timezone.utc) + timedelta(
-                    seconds=delay
-                )
+                event.next_delivery_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
         session.commit()
         if failure is not None:
             logger.warning(
@@ -249,8 +247,7 @@ def deliver_pending_alerts(
             select(AlertEvent.id)
             .where(
                 AlertEvent.delivery_status == "pending_delivery",
-                (AlertEvent.next_delivery_at.is_(None))
-                | (AlertEvent.next_delivery_at <= now),
+                (AlertEvent.next_delivery_at.is_(None)) | (AlertEvent.next_delivery_at <= now),
             )
             .order_by(AlertEvent.received_at)
             .limit(50)
@@ -313,14 +310,10 @@ def create_app(
         application.state.engine = None
         application.state.session_factory = session_factory
         delivery_enabled = (
-            session_factory is None
-            if enable_airflow_delivery is None
-            else enable_airflow_delivery
+            session_factory is None if enable_airflow_delivery is None else enable_airflow_delivery
         )
         worker_enabled = (
-            session_factory is None
-            if enable_delivery_worker is None
-            else enable_delivery_worker
+            session_factory is None if enable_delivery_worker is None else enable_delivery_worker
         )
         application.state.airflow_delivery_enabled = delivery_enabled
         if session_factory is None:

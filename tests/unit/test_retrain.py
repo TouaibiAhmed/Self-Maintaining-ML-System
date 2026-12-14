@@ -32,9 +32,7 @@ def test_quality_gates_accept_candidate_with_clear_f1_gain() -> None:
     candidate[positive_rows[:10]] = 0
     contracts = pd.Series(np.resize(["Month-to-month", "One year", "Two year"], len(truth)))
 
-    result = evaluate_quality_gates(
-        truth, champion, candidate, contracts, _settings(), seed=42
-    )
+    result = evaluate_quality_gates(truth, champion, candidate, contracts, _settings(), seed=42)
 
     assert result["passed"] is True
     assert result["f1_policy"]["difference"] >= 0.01
@@ -49,9 +47,7 @@ def test_quality_gates_reject_candidate_below_recall_floor() -> None:
     candidate = np.zeros_like(truth)
     contracts = pd.Series(np.resize(["Month-to-month", "One year", "Two year"], len(truth)))
 
-    result = evaluate_quality_gates(
-        truth, champion, candidate, contracts, _settings(), seed=42
-    )
+    result = evaluate_quality_gates(truth, champion, candidate, contracts, _settings(), seed=42)
 
     assert result["passed"] is False
     assert result["recall_floor"]["passed"] is False
@@ -109,8 +105,10 @@ def test_cooldown_includes_exact_boundary_and_rejects_naive_times() -> None:
 def test_labeled_frame_preserves_prediction_id_and_casts_model_columns() -> None:
     features = {
         column: (
-            0 if column in {"SeniorCitizen", "tenure"}
-            else 0.0 if column in {"MonthlyCharges", "TotalCharges"}
+            0
+            if column in {"SeniorCitizen", "tenure"}
+            else 0.0
+            if column in {"MonthlyCharges", "TotalCharges"}
             else "Female"
         )
         for column in EXPECTED_FEATURE_COLUMNS
@@ -144,9 +142,7 @@ def test_labeled_frame_rejects_missing_feature() -> None:
 
 
 def test_failure_reason_does_not_persist_exception_payload() -> None:
-    reason = _safe_failure_reason(
-        uuid4(), RuntimeError("feature payload should not be persisted")
-    )
+    reason = _safe_failure_reason(uuid4(), RuntimeError("feature payload should not be persisted"))
 
     assert "RuntimeError" in reason
     assert "feature payload" not in reason

@@ -163,9 +163,9 @@ def test_feature_drift_window_is_detected(connection, trained: dict, tmp_path: P
     assert features["MonthlyCharges"]["drifted"] is True
     assert features["Contract"]["drifted"] is True
     assert features["gender"]["drifted"] is False
-    assert result.summary["data_quality"]["out_of_range"]["MonthlyCharges"][
-        "above_reference_max"
-    ] > 0
+    assert (
+        result.summary["data_quality"]["out_of_range"]["MonthlyCharges"]["above_reference_max"] > 0
+    )
 
 
 def test_small_window_is_insufficient_data(connection, trained: dict, tmp_path: Path) -> None:
@@ -201,9 +201,7 @@ def test_few_labels_give_unknown_performance(connection, trained: dict, tmp_path
     assert result.labeled_count == 50
 
 
-def test_enough_labels_give_measured_performance(
-    connection, trained: dict, tmp_path: Path
-) -> None:
+def test_enough_labels_give_measured_performance(connection, trained: dict, tmp_path: Path) -> None:
     labels = _insert_traffic(connection, trained, "baseline", 400, seed=4)
     _deliver(connection, labels[:250])
 
