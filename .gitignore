@@ -32,3 +32,6 @@ mlflow_data/
 
 # Monitoring reports (generated)
 reports/
+
+# Local DVC cache/remote (DVC metadata and dvc.yaml remain tracked)
+.dvc_remote/

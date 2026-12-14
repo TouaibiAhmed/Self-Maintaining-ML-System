@@ -64,8 +64,10 @@ jobs:
       - name: Ruff format check
         run: ruff format --check .
 
-      - name: Unit and integration tests
-        run: pytest tests/unit tests/integration
+      - name: Unit, integration, and end-to-end tests
+        run: pytest tests/unit tests/integration tests/end_to_end
 
-      - name: Build application image (no push)
-        run: docker build --tag self-maintaining-ml-ci:${{ github.sha }} --build-arg GIT_COMMIT=${{ github.sha }} .
+      - name: Build training and optimized inference images (no push)
+        run: |
+          docker build --target training --tag self-maintaining-ml-train:${{ github.sha }} --build-arg GIT_COMMIT=${{ github.sha }} .
+          docker build --target inference --tag self-maintaining-ml-ci:${{ github.sha }} --build-arg GIT_COMMIT=${{ github.sha }} .

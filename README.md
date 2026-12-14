@@ -306,6 +306,28 @@ complete runtime configuration.
 Compose's model and database paths are container-specific and are set in
 `docker-compose.yml`; the host-side values above are used by local scripts.
 
+## DVC pipeline, notebooks, and environments
+
+- **Reproducible DVC pipeline (`dvc.yaml`, `params.yaml`):** defines
+  `prepare` → `train` (including 5-fold `StratifiedKFold` cross-validation) →
+  `evaluate` with a local DVC remote configured in `.dvc/config` (`../.dvc_remote`).
+  Install training/DVC dependencies with `pip install -r requirements-training.txt`
+  and reproduce via `dvc repro` (or run `python scripts/dvc_pipeline.py {prepare,train,evaluate}`).
+- **Exploration & CV notebooks (`notebooks/`):**
+  - `notebooks/01_eda_churn.ipynb`: dataset audit, missingness, churn rates by
+    Contract/InternetService/PaymentMethod, and split rationale.
+  - `notebooks/02_baseline_experiments.ipynb`: 5-fold `StratifiedKFold` comparison
+    between `LogisticRegression` and `RandomForestClassifier` with optional MLflow logging.
+- **Multi-stage Docker targets (`Dockerfile`):** `training` target includes
+  `requirements-training.txt` (DVC, pytest, matplotlib), while the default
+  `inference` target installs slim `requirements-inference.txt` for serving/monitoring.
+- **Environments & CD (`configs/`, `.github/workflows/cd.yml`):**
+  `configs/dev.env.example`, `configs/staging.env.example`, and
+  `configs/prod.env.example` pair with `docker-compose.staging.yml` and
+  `docker-compose.prod.yml`. After CI passes, CD builds and pushes `training`
+  and `inference` images to GHCR, smoke-tests `staging`, and gates `prod`
+  promotion on the GitHub `production` environment.
+
 ## Run tests locally
 
 The integration tests need PostgreSQL, but do not need the API or baseline
@@ -318,7 +340,7 @@ if (-not (Test-Path data\raw\WA_Fn-UseC_-Telco-Customer-Churn.csv)) {
 }
 docker compose --profile core up -d postgres
 docker compose --profile core run --build --rm migrate
-python -m pytest tests/unit tests/integration
+python -m pytest tests/unit tests/integration tests/end_to_end
 ```
 
 The Python 3.11 verification run for this revision reported `199 passed,

@@ -1,0 +1,22 @@
+# Production overrides: pull approved registry images tagged :prod with strict restart & cooldown.
+services:
+  migrate:
+    image: ${REGISTRY_IMAGE_TRAIN:-ghcr.io/touaibiahmed/self-maintaining-ml-train}:${IMAGE_TAG:-prod}
+    pull_policy: always
+
+  init-model:
+    image: ${REGISTRY_IMAGE_TRAIN:-ghcr.io/touaibiahmed/self-maintaining-ml-train}:${IMAGE_TAG:-prod}
+    pull_policy: always
+
+  api:
+    image: ${REGISTRY_IMAGE_API:-ghcr.io/touaibiahmed/self-maintaining-ml-api}:${IMAGE_TAG:-prod}
+    pull_policy: always
+    restart: always
+    environment:
+      LOG_LEVEL: INFO
+      COOLDOWN_HOURS: ${COOLDOWN_HOURS:-24}
+
+  monitor:
+    image: ${REGISTRY_IMAGE_API:-ghcr.io/touaibiahmed/self-maintaining-ml-api}:${IMAGE_TAG:-prod}
+    pull_policy: always
+    restart: always

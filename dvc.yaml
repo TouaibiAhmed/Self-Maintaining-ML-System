@@ -1,0 +1,55 @@
+stages:
+  prepare:
+    cmd: python scripts/dvc_pipeline.py prepare --params params.yaml
+    deps:
+      - scripts/dvc_pipeline.py
+      - app/training/data_prep.py
+      - app/training/data_validation.py
+      - data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv
+    params:
+      - data.raw_path
+      - data.production_pool_path
+      - data.reference_path
+      - data.work_dir
+      - data.production_pool_ratio
+      - data.holdout_ratio
+      - data.test_ratio_of_holdout
+      - data.seed
+    outs:
+      - data/processed/dvc/train.parquet
+      - data/processed/dvc/validation.parquet
+      - data/processed/dvc/test.parquet
+
+  train:
+    cmd: python scripts/dvc_pipeline.py train --params params.yaml
+    deps:
+      - scripts/dvc_pipeline.py
+      - app/training/train.py
+      - data/processed/dvc/train.parquet
+      - data/processed/dvc/validation.parquet
+    params:
+      - data.seed
+      - train.classifier
+      - train.class_weight
+      - train.max_iter
+      - train.c_value
+      - train.threshold_grid
+      - train.cv_folds
+      - train.artifact_dir
+    outs:
+      - artifacts/dvc_baseline/model.joblib
+      - artifacts/dvc_baseline/feature_schema.json
+      - artifacts/dvc_baseline/run_metadata.json
+
+  evaluate:
+    cmd: python scripts/dvc_pipeline.py evaluate --params params.yaml
+    deps:
+      - scripts/dvc_pipeline.py
+      - artifacts/dvc_baseline/model.joblib
+      - artifacts/dvc_baseline/run_metadata.json
+      - data/processed/dvc/test.parquet
+    params:
+      - evaluate.metrics_path
+    metrics:
+      - reports/dvc_eval/metrics.json:
+          cache: false

@@ -1,0 +1,20 @@
+# Staging overrides: pull pre-built registry images tagged :staging (no local build).
+services:
+  migrate:
+    image: ${REGISTRY_IMAGE:-ghcr.io/touaibiahmed/self-maintaining-ml-train}:${IMAGE_TAG:-staging}
+    pull_policy: always
+
+  init-model:
+    image: ${REGISTRY_IMAGE:-ghcr.io/touaibiahmed/self-maintaining-ml-train}:${IMAGE_TAG:-staging}
+    pull_policy: always
+
+  api:
+    image: ${REGISTRY_IMAGE:-ghcr.io/touaibiahmed/self-maintaining-ml-api}:${IMAGE_TAG:-staging}
+    pull_policy: always
+    environment:
+      LOG_LEVEL: INFO
+      COOLDOWN_HOURS: ${COOLDOWN_HOURS:-6}
+
+  monitor:
+    image: ${REGISTRY_IMAGE:-ghcr.io/touaibiahmed/self-maintaining-ml-api}:${IMAGE_TAG:-staging}
+    pull_policy: always

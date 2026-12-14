@@ -1,0 +1,7 @@
+# Keep DVC focused on data and model pipeline artifacts
+.venv/
+.git/
+mlruns/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

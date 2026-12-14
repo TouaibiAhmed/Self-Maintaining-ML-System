@@ -18,3 +18,4 @@ evidently==0.7.23
 prometheus-client==0.26.0
 mlflow==3.18.1
 matplotlib==3.11.2
+pyyaml==6.0.4

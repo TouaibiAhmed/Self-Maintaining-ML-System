@@ -56,10 +56,11 @@ services:
       start_period: 5s
 
   migrate:
-    image: self-maintaining-ml-app:py311
+    image: self-maintaining-ml-train:py311
     build:
       context: .
       dockerfile: Dockerfile
+      target: training
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     profiles: ["core", "full"]
@@ -71,10 +72,11 @@ services:
         condition: service_healthy
 
   init-model:
-    image: self-maintaining-ml-app:py311
+    image: self-maintaining-ml-train:py311
     build:
       context: .
       dockerfile: Dockerfile
+      target: training
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     profiles: ["core", "full"]
@@ -96,6 +98,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: inference
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     profiles: ["core", "full"]
@@ -118,6 +121,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: inference
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     profiles: ["full"]

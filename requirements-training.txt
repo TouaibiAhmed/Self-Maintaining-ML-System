@@ -1,0 +1,3 @@
+# Full training + DVC + experimentation dependencies.
+-r requirements.txt
+dvc==3.67.1
