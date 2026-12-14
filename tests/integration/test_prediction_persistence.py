@@ -43,7 +43,8 @@ def settings(tmp_path_factory: pytest.TempPathFactory) -> Settings:
             artifacts_dir=root / "artifacts",
             production_pool_path=root / "pool.csv",
             reference_path=root / "reference.parquet",
-        )
+        ),
+        log_to_mlflow=False,
     )
     return Settings(
         model_dir=result["artifact_path"],

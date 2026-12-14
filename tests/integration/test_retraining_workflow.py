@@ -18,6 +18,7 @@ from app.core.config import Settings
 from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, EXPECTED_FEATURE_DTYPES
 from app.db.models import PromotionEvent, RetrainingRun
 from app.db.session import engine
+from app.training.mlflow_tracking import ModelRegistration
 from app.training.promote import GateResult, promote
 from app.training.run_retraining import RunRetrainingConfig, run_retraining
 from app.training.state import RetrainingState
@@ -139,6 +140,23 @@ def _configure_run(
         return False, None
 
     monkeypatch.setattr(workflow_module, "_create_run", create_run)
+    registration = ModelRegistration(
+        run_id="mlflow-test-run",
+        model_name="churn-model-test",
+        model_version="1",
+        tracking_uri="http://127.0.0.1:5000",
+        model_alias="champion",
+    )
+    monkeypatch.setattr(
+        workflow_module,
+        "log_and_register_model",
+        lambda **_: registration,
+    )
+    monkeypatch.setattr(workflow_module, "log_evaluation_metrics", lambda *_: None)
+    monkeypatch.setattr(workflow_module, "set_decision_tag", lambda *_: None)
+    monkeypatch.setattr(workflow_module, "get_champion_alias_version", lambda *_: "1")
+    monkeypatch.setattr(workflow_module, "set_champion_alias", lambda *_: None)
+    monkeypatch.setattr(workflow_module, "restore_champion_alias", lambda *_: None)
     return settings, config, frame, champion_path
 
 
@@ -397,6 +415,46 @@ def test_retraining_rejects_worse_and_promotes_qualified_candidate(
             active_version = json.loads(pointer.read_text(encoding="utf-8"))["version"]
             assert active_version == result.active_champion
             assert all(gate["passed"] for gate in result.gates)
+    finally:
+        _cleanup(run_ids)
+
+
+def test_mlflow_tag_failure_still_finishes_rejected_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings, config, frame, champion_path = _configure_run(tmp_path, monkeypatch)
+    pointer = config.artifacts_dir / "champion.json"
+    pointer.write_text(json.dumps({"version": champion_path.name}), encoding="utf-8")
+
+    def fail_decision_tag(*_: Any) -> None:
+        raise ConnectionError("MLflow unavailable")
+
+    monkeypatch.setattr(workflow_module, "set_decision_tag", fail_decision_tag)
+    run_ids: list[uuid.UUID] = []
+    try:
+        result = run_retraining(
+            "manual",
+            settings=settings,
+            engine=engine,
+            config=config,
+            data_loader=lambda _: frame,
+            trainer=_candidate_trainer(config.artifacts_dir),
+            evaluator=_fake_evaluator(worse=True),
+        )
+        run_id = uuid.UUID(result.run_id)
+        run_ids.append(run_id)
+        with engine.connect() as connection:
+            row = connection.execute(
+                select(RetrainingRun.ended_at, RetrainingRun.details).where(
+                    RetrainingRun.run_id == run_id
+                )
+            ).one()
+
+        assert result.final_state == RetrainingState.REJECTED_QUALITY.value
+        assert row.ended_at is not None
+        assert row.details["mlflow_decision_tag_error"] == "ConnectionError"
+        assert json.loads(pointer.read_text(encoding="utf-8"))["version"] == champion_path.name
     finally:
         _cleanup(run_ids)
 

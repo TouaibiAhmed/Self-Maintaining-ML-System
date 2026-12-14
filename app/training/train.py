@@ -39,6 +39,11 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from app.core.model_loader import EXPECTED_FEATURE_COLUMNS, EXPECTED_FEATURE_DTYPES
 from app.training.data_prep import clean, load_raw
 from app.training.data_validation import REQUIRED_COLUMNS, validate_cleaned
+from app.training.mlflow_tracking import (
+    MlflowTrackingSettings,
+    ModelRegistration,
+    log_and_register_model,
+)
 
 DEFAULT_RAW_PATH = Path("data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv")
 DEFAULT_ARTIFACTS_PATH = Path("artifacts")
@@ -353,12 +358,31 @@ def train_candidate(
     }
 
 
-def train(config: TrainConfig | Mapping[str, Any] | None = None) -> dict[str, Any]:
+def train(
+    config: TrainConfig | Mapping[str, Any] | None = None,
+    *,
+    log_to_mlflow: bool = True,
+    trigger_source: str = "initial",
+) -> dict[str, Any]:
     """Train the baseline model and return its artifact directory and metrics."""
     settings = _config_from_input(config)
     raw = load_raw(settings.raw_path)
     cleaned = clean(raw)
     validate_cleaned(cleaned)
+    validation_report = {
+        "status": "passed",
+        "row_count": len(cleaned),
+        "columns": list(cleaned.columns),
+        "missing_counts": {
+            column: int(count)
+            for column, count in cleaned.isna().sum().items()
+            if count
+        },
+        "churn_class_counts": {
+            str(label): int(count)
+            for label, count in cleaned["Churn"].value_counts().sort_index().items()
+        },
+    }
     cleaned.insert(0, "row_id", np.arange(len(cleaned), dtype=np.int64))
 
     production_pool, remaining = train_test_split(
@@ -431,11 +455,13 @@ def train(config: TrainConfig | Mapping[str, Any] | None = None) -> dict[str, An
             "dtypes": {column: str(cleaned[column].dtype) for column in feature_columns},
         },
     )
+    raw_hash = _sha256(settings.raw_path)
     _write_json(
         artifact_dir / "run_metadata.json",
         {
             "seed": settings.seed,
-            "raw_sha256": _sha256(settings.raw_path),
+            "raw_sha256": raw_hash,
+            "dataset_version": raw_hash,
             "git_commit": _git_commit(),
             "python_version": platform.python_version(),
             "library_versions": {
@@ -454,4 +480,33 @@ def train(config: TrainConfig | Mapping[str, Any] | None = None) -> dict[str, An
         settings.reference_path.parent.mkdir(parents=True, exist_ok=True)
         train_df.to_parquet(settings.reference_path, index=False)
 
-    return {"artifact_path": artifact_dir, "metrics": metrics}
+    registration: ModelRegistration | None = None
+    if log_to_mlflow:
+        registration = log_and_register_model(
+            model=pipeline,
+            feature_schema_path=artifact_dir / "feature_schema.json",
+            params={
+                "seed": settings.seed,
+                "classifier": "LogisticRegression",
+                "class_weight": "balanced",
+                "max_iter": 1000,
+                "threshold": threshold,
+                "split_sizes": metrics["split_sizes"],
+            },
+            metrics=metrics,
+            dataset_version=raw_hash,
+            git_commit=_git_commit(),
+            validation_report=validation_report,
+            run_id=str(uuid.uuid4()),
+            trigger_source=trigger_source,
+            decision="SUCCEEDED",
+            run_name=f"baseline-{version}",
+            settings=MlflowTrackingSettings(),
+        )
+
+    return {
+        "artifact_path": artifact_dir,
+        "metrics": metrics,
+        "dataset_version": raw_hash,
+        "mlflow_registration": registration,
+    }

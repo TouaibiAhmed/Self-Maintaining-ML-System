@@ -113,8 +113,45 @@ services:
       retries: 5
       start_period: 20s
 
+  mlflow:
+    build:
+      context: ./services/mlflow
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - sqlite:////mlflow/backend/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination
+      - /mlflow/artifacts
+    volumes:
+      - mlflow_backend:/mlflow/backend
+      - mlflow_artifacts:/mlflow/artifacts
+    ports:
+      - "127.0.0.1:5000:5000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; response = urlopen('http://127.0.0.1:5000/health', timeout=2); response.close()",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+
 volumes:
   pgdata:
   alertmanager_data:
   prometheus_data:
   grafana_data:
+  mlflow_backend:
+  mlflow_artifacts:

@@ -21,6 +21,16 @@ from app.db.session import create_db_engine
 from .data_validation import TrainingFrameReport, validate_training_frame
 from .dataset import create_snapshot, fetch_eligible_labeled_data, split_time_aware
 from .evaluate import evaluate_models
+from .mlflow_tracking import (
+    MlflowTrackingSettings,
+    ModelRegistration,
+    get_champion_alias_version,
+    log_and_register_model,
+    log_evaluation_metrics,
+    restore_champion_alias,
+    set_champion_alias,
+    set_decision_tag,
+)
 from .promote import (
     GateResult,
     active_champion_version,
@@ -84,6 +94,9 @@ def run_retraining(
     candidate_version: str | None = None
     dataset_version: str | None = None
     champion_version: str | None = None
+    registration: ModelRegistration | None = None
+    previous_alias_version: str | None = None
+    alias_update_attempted = False
     promoted = False
     result: RetrainingResult | None = None
 
@@ -189,11 +202,34 @@ def run_retraining(
         )
         candidate_version = str(candidate["candidate_version"])
         candidate_path = Path(candidate["artifact_path"])
+        candidate_store = ModelStore(candidate_path)
+        candidate_metadata = candidate.get("metadata") or {}
+        registration = log_and_register_model(
+            model=candidate_store.active_model,
+            feature_schema_path=candidate_path / "feature_schema.json",
+            params={
+                "seed": runtime_config.seed,
+                "classifier": "LogisticRegression",
+                "class_weight": "balanced",
+                "max_iter": 1000,
+                "base_training_rows": len(base_train),
+                "new_training_rows": len(train_part),
+                "training_artifact_metrics": candidate.get("metrics", {}),
+            },
+            metrics=candidate.get("metrics", {}),
+            dataset_version=dataset_version,
+            git_commit=candidate_metadata.get("git_commit"),
+            validation_report=report.to_dict(),
+            run_id=str(run_id),
+            trigger_source=trigger_source,
+            decision="PENDING",
+            run_name=f"retraining-{run_id}",
+            settings=MlflowTrackingSettings(),
+        )
 
         _transition(db_engine, run_id, RetrainingState.EVALUATION)
         state = RetrainingState.EVALUATION
         champion = ModelStore(runtime_config.artifacts_dir / champion_version)
-        candidate_store = ModelStore(candidate_path)
         evaluation = evaluate(
             champion,
             candidate_store,
@@ -202,6 +238,17 @@ def run_retraining(
             engine=db_engine,
             bootstrap_n=runtime_settings.bootstrap_n,
             seed=runtime_config.seed,
+        )
+        log_evaluation_metrics(
+            registration,
+            {
+                "holdout_sample_count": evaluation["sample_count"],
+                "candidate_metrics": evaluation["candidate"],
+                "champion_metrics": evaluation["champion"],
+                "paired_f1_difference_ci": evaluation["bootstrap_ci"],
+                "candidate_contract_f1": evaluation["segment_f1"]["candidate"],
+                "champion_contract_f1": evaluation["segment_f1"]["champion"],
+            },
         )
         gates = apply_gates(
             data_report=report,
@@ -231,13 +278,17 @@ def run_retraining(
                 candidate_version=candidate_version,
                 artifacts_dir=runtime_config.artifacts_dir,
             )
+            details = {"validation_report": report.to_dict()}
+            tag_error = _try_set_decision_tag(registration, state, run_id)
+            if tag_error:
+                details["mlflow_decision_tag_error"] = tag_error
             _finish_run(
                 db_engine,
                 run_id,
                 candidate_version=candidate_version,
                 dataset_version=dataset_version,
                 failure_reason="One or more quality gates rejected the candidate.",
-                details={"validation_report": report.to_dict()},
+                details=details,
                 ended_at=datetime.now(timezone.utc),
             )
             return _build_result(run_id, state, gates, champion_version)
@@ -257,12 +308,17 @@ def run_retraining(
         if not promotion["promoted"]:
             _transition(db_engine, run_id, RetrainingState.ROLLBACK)
             state = RetrainingState.ROLLBACK
+            details = {}
+            tag_error = _try_set_decision_tag(registration, state, run_id)
+            if tag_error:
+                details["mlflow_decision_tag_error"] = tag_error
             _finish_run(
                 db_engine,
                 run_id,
                 candidate_version=candidate_version,
                 dataset_version=dataset_version,
                 failure_reason=promotion.reason,
+                details=details,
                 ended_at=datetime.now(timezone.utc),
             )
             return _build_result(run_id, state, gates, champion_version)
@@ -282,26 +338,37 @@ def run_retraining(
             _transition(db_engine, run_id, RetrainingState.ROLLBACK)
             state = RetrainingState.ROLLBACK
             champion_version = restored_version
+            details = {}
+            tag_error = _try_set_decision_tag(registration, state, run_id)
+            if tag_error:
+                details["mlflow_decision_tag_error"] = tag_error
             _finish_run(
                 db_engine,
                 run_id,
                 candidate_version=candidate_version,
                 dataset_version=dataset_version,
                 failure_reason=serving_reason,
+                details=details,
                 ended_at=datetime.now(timezone.utc),
             )
             return _build_result(run_id, state, gates, champion_version)
 
-        _transition(db_engine, run_id, RetrainingState.SUCCEEDED)
-        state = RetrainingState.SUCCEEDED
-        champion_version = candidate_version
-        _finish_run(
+        tracking_settings = MlflowTrackingSettings()
+        previous_alias_version = get_champion_alias_version(tracking_settings)
+        alias_update_attempted = True
+        set_champion_alias(registration)
+        set_decision_tag(registration, RetrainingState.SUCCEEDED.value)
+        _complete_success(
             db_engine,
             run_id,
             candidate_version=candidate_version,
             dataset_version=dataset_version,
             ended_at=datetime.now(timezone.utc),
         )
+        state = RetrainingState.SUCCEEDED
+        champion_version = candidate_version
+        promoted = False
+        alias_update_attempted = False
         return _build_result(run_id, state, gates, champion_version)
     except Exception as exc:
         failure_reason = f"{type(exc).__name__} during retraining; candidate was not accepted."
@@ -317,6 +384,12 @@ def run_retraining(
                 promoted = False
             except Exception:
                 logger.exception("Could not roll back promoted candidate run_id=%s", run_id)
+        if alias_update_attempted and registration is not None:
+            try:
+                restore_champion_alias(registration, previous_alias_version)
+                alias_update_attempted = False
+            except Exception:
+                logger.exception("Could not restore MLflow alias run_id=%s", run_id)
         if report is not None:
             gates = apply_gates(
                 data_report=report,
@@ -343,13 +416,17 @@ def run_retraining(
                 )
                 _transition(db_engine, run_id, target_state)
                 state = target_state
+            details = {"exception_type": type(exc).__name__}
+            tag_error = _try_set_decision_tag(registration, state, run_id)
+            if tag_error:
+                details["mlflow_decision_tag_error"] = tag_error
             _finish_run(
                 db_engine,
                 run_id,
                 candidate_version=candidate_version,
                 dataset_version=dataset_version,
                 failure_reason=failure_reason,
-                details={"exception_type": type(exc).__name__},
+                details=details,
                 ended_at=datetime.now(timezone.utc),
             )
         except Exception:
@@ -473,6 +550,21 @@ def _record_decision(
     )
 
 
+def _try_set_decision_tag(
+    registration: ModelRegistration | None,
+    state: RetrainingState,
+    run_id: uuid.UUID,
+) -> str | None:
+    if registration is None:
+        return None
+    try:
+        set_decision_tag(registration, state.value)
+    except Exception as exc:
+        logger.exception("Could not tag MLflow model decision run_id=%s", run_id)
+        return type(exc).__name__
+    return None
+
+
 def _finish_run(
     engine: Engine,
     run_id: uuid.UUID,
@@ -503,6 +595,32 @@ def _finish_run(
             RetrainingRun.__table__.update()
             .where(RetrainingRun.run_id == run_id)
             .values(**values)
+        )
+
+
+def _complete_success(
+    engine: Engine,
+    run_id: uuid.UUID,
+    *,
+    candidate_version: str,
+    dataset_version: str,
+    ended_at: datetime,
+) -> None:
+    with engine.begin() as connection:
+        transition_retraining_run(connection, run_id, RetrainingState.SUCCEEDED)
+        row = connection.execute(
+            select(RetrainingRun.details).where(RetrainingRun.run_id == run_id).with_for_update()
+        ).one()
+        updated_details = dict(row.details or {})
+        connection.execute(
+            RetrainingRun.__table__.update()
+            .where(RetrainingRun.run_id == run_id)
+            .values(
+                candidate_version=candidate_version,
+                dataset_version=dataset_version,
+                ended_at=ended_at,
+                details=updated_details,
+            )
         )
 
 

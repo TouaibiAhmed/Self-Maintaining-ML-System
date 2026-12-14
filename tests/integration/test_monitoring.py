@@ -42,7 +42,8 @@ def trained(tmp_path_factory: pytest.TempPathFactory) -> dict:
             artifacts_dir=root / "artifacts",
             production_pool_path=root / "pool.csv",
             reference_path=root / "reference.parquet",
-        )
+        ),
+        log_to_mlflow=False,
     )
     model = joblib.load(result["artifact_path"] / "model.joblib")
     return {

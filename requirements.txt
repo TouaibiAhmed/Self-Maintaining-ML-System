@@ -16,3 +16,4 @@ psycopg[binary]==3.2.3
 alembic==1.14.0
 evidently==0.7.23
 prometheus-client==0.26.0
+mlflow==3.18.1

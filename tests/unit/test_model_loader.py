@@ -15,7 +15,8 @@ def model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
             artifacts_dir=root / "artifacts",
             production_pool_path=root / "production_pool.csv",
             reference_path=root / "reference.parquet",
-        )
+        ),
+        log_to_mlflow=False,
     )
     return result["artifact_path"]
 

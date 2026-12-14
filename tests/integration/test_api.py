@@ -44,7 +44,8 @@ def _settings(tmp_path: Path) -> Settings:
             artifacts_dir=tmp_path / "artifacts",
             production_pool_path=tmp_path / "pool.csv",
             reference_path=tmp_path / "reference.parquet",
-        )
+        ),
+        log_to_mlflow=False,
     )
     return Settings(
         model_dir=result["artifact_path"],

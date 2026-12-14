@@ -58,12 +58,16 @@ The initial training command is:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
+docker compose up --build -d mlflow
 python scripts\train_initial_model.py
 ```
 
 Training validates the cleaned input schema, writes a 30% labeled production
 pool to `data/processed/production_pool.csv`, and creates versioned artifacts
-under `artifacts/`. The remaining data is split into stratified
+under `artifacts/`. It logs training provenance, metrics, the model, and
+`feature_schema.json` to MLflow, then registers the baseline. The `champion`
+registry alias is initialized only when it does not already exist. The
+remaining data is split into stratified
 train/validation/test sets using seed 42. The fixed reference training sample
 is written to `data/reference/reference.parquet` only when it does not already
 exist.
@@ -102,7 +106,7 @@ while ((docker inspect --format '{{.State.Health.Status}}' $postgresId) -ne 'hea
     Start-Sleep -Seconds 2
 }
 python scripts\initialize_db.py
-docker compose up --build -d alert-receiver alertmanager prometheus grafana
+docker compose up --build -d alert-receiver alertmanager prometheus grafana mlflow
 docker compose ps
 ```
 
@@ -141,24 +145,34 @@ events form the new training part; the newest 30% are reserved as its
 time-aware evaluation holdout. Each snapshot's manifest records the Parquet
 SHA-256, class counts, row count, and event-time range.
 Promotion requires every policy gate to pass, including the paired 95%
-bootstrap interval and Contract-segment F1 checks. Rejected candidates remain
-unpromoted; the run, evaluations, and decision are recorded in PostgreSQL.
-Every retraining state transition is appended to the run's audit details. This
-manual workflow does not use Airflow or MLflow.
+bootstrap interval and Contract-segment F1 checks. Every trained candidate is
+registered in MLflow and tagged with its final decision; rejected candidates
+remain in the registry without changing the `champion` alias. Successful
+promotion updates that alias only after the serving smoke test. The run,
+evaluations, and decision are also recorded in PostgreSQL, and every
+retraining state transition is appended to the run's audit details. This
+manual workflow does not use Airflow.
 
 On promotion, `artifacts\champion.json` is atomically updated and the previous
 champion is preserved in `artifacts\last_known_good.json`. The API does not
-hot-swap models: set `MODEL_DIR` to the promoted artifact and restart the API
-to serve it. Keep older versioned artifacts for rollback.
+hot-swap models from the registry alias: set `MODEL_DIR` to the promoted
+artifact and restart the API to serve it. Keep older versioned artifacts for
+rollback.
 
 Open these local-only URLs:
 
 - Grafana: <http://127.0.0.1:3000> (credentials from `.env`)
 - Prometheus: <http://127.0.0.1:9090>
 - Alertmanager: <http://127.0.0.1:9093>
+- MLflow: <http://127.0.0.1:5000>
 - Alert receiver health: <http://127.0.0.1:8002/health>
 - API metrics: <http://127.0.0.1:8000/metrics>
 - Monitoring metrics: <http://127.0.0.1:8001/metrics>
+
+The MLflow service stores its SQLite backend and artifacts in separate named
+Docker volumes. Set `MLFLOW_INTEGRATION_URI=http://127.0.0.1:5000` before
+running `pytest tests\integration\test_mlflow_service.py` to exercise registry
+registration and alias behavior against the running service.
 
 The provisioned Grafana dashboard is named **Self-Maintaining ML System**.
 The F1 panel displays `Unknown` in neutral gray when labeled performance is
