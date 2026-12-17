@@ -26,8 +26,8 @@ DELIVERY_POLL_SECONDS = 2
 MAX_RETRY_DELAY_SECONDS = 300
 
 
-class AirflowDeliveryError(RuntimeError):
-    """Airflow rejected or could not receive a DAG-run delivery."""
+class FlowRunDeliveryError(RuntimeError):
+    """Prefect rejected or could not receive a request to start the retraining flow."""
 
 
 class AlertmanagerAlert(BaseModel):
@@ -121,41 +121,40 @@ def store_alerts(session_factory: sessionmaker, alerts: list[AlertmanagerAlert])
         session.close()
 
 
-def trigger_airflow_dag(
+def trigger_prefect_flow(
     alert_event: AlertEvent,
     *,
     client: httpx.Client | None = None,
-) -> None:
-    """Create one Airflow DAG run using the durable alert UUID as its run ID."""
-    url = os.getenv(
-        "AIRFLOW_DAG_RUN_URL",
-        "http://airflow-webserver:8080/api/v1/dags/retraining_dag/dagRuns",
-    )
-    username = os.getenv("AIRFLOW_API_USERNAME", "airflow")
-    password = os.getenv("AIRFLOW_API_PASSWORD", "change-me-local-only")
-    payload = {
-        "dag_run_id": str(alert_event.id),
-        "conf": {
-            "alert_id": str(alert_event.id),
-            "alertname": alert_event.alertname,
-            "alert_status": alert_event.status,
-            "alert": alert_event.payload,
-        },
-    }
+) -> str:
+    """Start one retraining flow run per alert and return its Prefect flow-run ID.
+
+    The alert UUID is the idempotency key, so a repeated delivery returns the same run.
+    """
+    api_url = os.getenv("PREFECT_API_URL", "http://prefect-server:4200/api").rstrip("/")
+    deployment = os.getenv("PREFECT_DEPLOYMENT", "retraining-flow/retraining")
     own_client = client is None
-    request_client = client or httpx.Client(timeout=3.0)
+    request_client = client or httpx.Client(timeout=5.0)
     try:
-        response = request_client.post(
-            url,
-            json=payload,
-            auth=(username, password),
+        found = request_client.get(f"{api_url}/deployments/name/{deployment}")
+        found.raise_for_status()
+        created = request_client.post(
+            f"{api_url}/deployments/{found.json()['id']}/create_flow_run",
+            json={
+                "idempotency_key": str(alert_event.id),
+                "tags": ["alert", alert_event.alertname],
+                "parameters": {
+                    "trigger_source": "alert",
+                    "alert_id": str(alert_event.id),
+                    "alertname": alert_event.alertname,
+                    "alert_status": alert_event.status,
+                },
+            },
         )
-        if response.status_code == 409:
-            return
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise AirflowDeliveryError(
-            f"Airflow DAG-run request failed ({type(exc).__name__})."
+        created.raise_for_status()
+        return str(created.json()["id"])
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise FlowRunDeliveryError(
+            f"Prefect flow-run request failed ({type(exc).__name__})."
         ) from exc
     finally:
         if own_client:
@@ -166,13 +165,13 @@ def deliver_alert_event(
     session_factory: sessionmaker,
     event_id: UUID,
     *,
-    trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
+    trigger: Callable[[AlertEvent], str] = trigger_prefect_flow,
     max_attempts: int | None = None,
     base_delay_seconds: int | None = None,
 ) -> bool:
     """Attempt delivery once and persist bounded retry state for transient failures."""
-    attempts_limit = max_attempts or int(os.getenv("AIRFLOW_DELIVERY_MAX_ATTEMPTS", "8"))
-    base_delay = base_delay_seconds or int(os.getenv("AIRFLOW_DELIVERY_BASE_DELAY_SECONDS", "5"))
+    attempts_limit = max_attempts or int(os.getenv("DELIVERY_MAX_ATTEMPTS", "8"))
+    base_delay = base_delay_seconds or int(os.getenv("DELIVERY_BASE_DELAY_SECONDS", "5"))
     session: Session = session_factory()
     try:
         event = session.get(AlertEvent, event_id)
@@ -186,10 +185,11 @@ def deliver_alert_event(
     finally:
         session.close()
 
-    failure: AirflowDeliveryError | None = None
+    failure: FlowRunDeliveryError | None = None
+    flow_run_id: str | None = None
     try:
-        trigger(detached_event)
-    except AirflowDeliveryError as exc:
+        flow_run_id = trigger(detached_event)
+    except FlowRunDeliveryError as exc:
         failure = exc
 
     session = session_factory()
@@ -202,7 +202,7 @@ def deliver_alert_event(
             event.delivery_status = "delivered"
             event.delivery_error = None
             event.next_delivery_at = None
-            event.dag_run_id = str(event.id)
+            event.flow_run_id = flow_run_id
         else:
             event.delivery_error = str(failure)[:1000]
             if event.delivery_attempts >= attempts_limit:
@@ -218,7 +218,7 @@ def deliver_alert_event(
         session.commit()
         if failure is not None:
             logger.warning(
-                "airflow_alert_delivery_failed",
+                "flow_run_delivery_failed",
                 extra={
                     "alert_event_id": str(event_id),
                     "delivery_attempt": event.delivery_attempts,
@@ -237,7 +237,7 @@ def deliver_alert_event(
 def deliver_pending_alerts(
     session_factory: sessionmaker,
     *,
-    trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
+    trigger: Callable[[AlertEvent], str] = trigger_prefect_flow,
 ) -> int:
     """Deliver due events in bounded batches; database failures remain visible."""
     session: Session = session_factory()
@@ -263,7 +263,7 @@ def deliver_pending_alerts(
 
 async def _delivery_retry_loop(
     session_factory: sessionmaker,
-    trigger: Callable[[AlertEvent], None],
+    trigger: Callable[[AlertEvent], str],
 ) -> None:
     while True:
         try:
@@ -273,7 +273,7 @@ async def _delivery_retry_loop(
                 trigger=trigger,
             )
         except SQLAlchemyError:
-            logger.exception("airflow_alert_delivery_retry_failed")
+            logger.exception("flow_run_delivery_retry_failed")
         await asyncio.sleep(DELIVERY_POLL_SECONDS)
 
 
@@ -299,8 +299,8 @@ def _database_url_from_environment() -> str | URL:
 def create_app(
     session_factory: sessionmaker | None = None,
     *,
-    airflow_trigger: Callable[[AlertEvent], None] = trigger_airflow_dag,
-    enable_airflow_delivery: bool | None = None,
+    flow_trigger: Callable[[AlertEvent], str] = trigger_prefect_flow,
+    enable_flow_delivery: bool | None = None,
     enable_delivery_worker: bool | None = None,
 ) -> FastAPI:
     """Create the receiver app; tests can inject an isolated SQLAlchemy session factory."""
@@ -310,12 +310,12 @@ def create_app(
         application.state.engine = None
         application.state.session_factory = session_factory
         delivery_enabled = (
-            session_factory is None if enable_airflow_delivery is None else enable_airflow_delivery
+            session_factory is None if enable_flow_delivery is None else enable_flow_delivery
         )
         worker_enabled = (
             session_factory is None if enable_delivery_worker is None else enable_delivery_worker
         )
-        application.state.airflow_delivery_enabled = delivery_enabled
+        application.state.flow_delivery_enabled = delivery_enabled
         if session_factory is None:
             engine: Engine = create_engine(
                 _database_url_from_environment(),
@@ -331,8 +331,8 @@ def create_app(
         retry_task = None
         if worker_enabled:
             retry_task = asyncio.create_task(
-                _delivery_retry_loop(application.state.session_factory, airflow_trigger),
-                name="airflow-alert-delivery-retry",
+                _delivery_retry_loop(application.state.session_factory, flow_trigger),
+                name="flow-run-delivery-retry",
             )
         try:
             yield
@@ -386,9 +386,9 @@ def create_app(
             )
             raise HTTPException(status_code=500, detail="Alert storage is misconfigured") from None
 
-        if getattr(application.state, "airflow_delivery_enabled", False):
+        if getattr(application.state, "flow_delivery_enabled", False):
             for event_id in inserted_ids:
-                deliver_alert_event(factory, event_id, trigger=airflow_trigger)
+                deliver_alert_event(factory, event_id, trigger=flow_trigger)
         inserted = len(inserted_ids)
         duplicates = len(webhook.alerts) - inserted
         logger.info(

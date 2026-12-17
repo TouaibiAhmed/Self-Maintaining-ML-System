@@ -149,4 +149,4 @@ class AlertEvent(Base):
     )
     next_delivery_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delivery_error: Mapped[str | None] = mapped_column(Text)
-    dag_run_id: Mapped[str | None] = mapped_column(Text)
+    flow_run_id: Mapped[str | None] = mapped_column(Text)

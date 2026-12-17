@@ -5,7 +5,7 @@
 The `core` Docker Compose profile contains PostgreSQL 16, the one-shot Alembic
 migration service, MLflow, one-shot baseline initialization, and the FastAPI
 service. The `full` profile adds the monitor, Prometheus, Grafana, Alertmanager,
-the alert receiver, and Airflow. Published ports are bound to `127.0.0.1`;
+the alert receiver, and Prefect. Published ports are bound to `127.0.0.1`;
 PostgreSQL and MLflow use named volumes, as do the monitoring services and
 model artifacts.
 
@@ -92,27 +92,36 @@ as `ROLLBACK`. Operators can trigger the same rollback with
 by the pinned MLflow version, so a separate database pointer table is not
 needed.
 
-## Airflow orchestration and trigger policy
+## Prefect orchestration and trigger policy
 
-The Airflow 2.10.5 image uses `LocalExecutor` and PostgreSQL database `airflow`
-for its metadata. Its DAG directory, application package, training data, and
-versioned artifacts are mounted into both the webserver and scheduler. The DAG
-has one active run at a time, disables catchup, and applies task timeouts. Its
-ordered stages are trigger/cooldown check, labeled-data fetch and validation,
-snapshot creation, candidate training and paired evaluation, quality gates,
-registration, promotion, serving smoke test, and final result recording.
+Prefect 3.6 runs the retraining workflow. The `prefect-server` service (API and
+UI on port 4200) stores flow-run history in the PostgreSQL database `prefect`.
+The `prefect-worker` service is built from the project's training image, so the
+flow calls the application code directly in the same Python environment. It
+serves one deployment, `retraining-flow/retraining`, with a nightly cron
+schedule (`RETRAIN_SCHEDULE_CRON`, UTC) whose runs carry
+`trigger_source=scheduled`, and it executes at most one run at a time.
 
-The alert event UUID is also used as the Airflow DAG-run ID. Scheduled runs use
-a stable UUID derived from the scheduled Airflow run ID. Stage outputs and
-decisions are persisted under `retraining_runs.details`; XCom contains only
-small reports, artifact paths, and IDs. Candidate directory names are
+`workflows/retraining_flow.py` runs eleven ordered Prefect tasks: trigger and
+cooldown check, labeled-data fetch and validation, snapshot creation, candidate
+training and paired evaluation, quality gates, registration, promotion, serving
+smoke test, and final result recording. Each task has a time limit. The stage
+logic lives in `app/training/retraining_workflow.py` and does not import
+Prefect.
+
+An alert-triggered run uses the alert event UUID as its retraining run ID;
+other runs use a stable UUID derived from the Prefect flow-run ID. Stage outputs
+and decisions are persisted under `retraining_runs.details.workflow`, so a
+retried stage returns its saved result. Candidate directory names are
 deterministic per run, MLflow registration is reused on retry, evaluation rows
 are replaced idempotently, and promotion remains idempotent by `run_id`.
 
-Only network and database-connection failures are retried. Invalid data fails
-without retries, and quality-gate rejection is recorded as a terminal decision;
-neither path promotes the candidate. A task failure callback records the
-failure and rolls back only if a promotion had already completed.
+Only network and database-connection failures are retried (three times, with
+30, 60 and 120 second delays); a timed-out stage is not retried. Invalid data
+and quality-gate rejection are recorded as terminal decisions, and the flow run
+completes with that decision; neither path promotes the candidate. Any other
+failure is recorded, rolled back only if a promotion had already completed, and
+the flow run is marked failed.
 
 Trigger policy is intentionally conservative:
 
@@ -126,11 +135,12 @@ Trigger policy is intentionally conservative:
 - Cooldown applies to all training-capable triggers. Passing a trigger policy
   only permits evaluation; every promotion quality gate must still pass.
 
-The alert receiver commits the event before contacting Airflow. Failed
-deliveries remain `pending_delivery` and are retried with exponential backoff;
-after `AIRFLOW_DELIVERY_MAX_ATTEMPTS` they become `delivery_failed` for
-operator review. The event UUID is reused for every attempt, so Airflow's
-duplicate-run response is treated as successful delivery.
+The alert receiver commits the event before contacting Prefect. It looks up
+the deployment and creates a flow run with the event UUID as the idempotency
+key, so a repeated delivery returns the same flow run; the Prefect flow-run ID
+is stored in `alert_events.flow_run_id`. Failed deliveries remain
+`pending_delivery` and are retried with exponential backoff; after
+`DELIVERY_MAX_ATTEMPTS` they become `delivery_failed` for operator review.
 
 ## Delayed labels
 

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version as package_version
 from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 
 if __package__ in (None, ""):
@@ -65,6 +65,7 @@ from app.training.run_retraining import (  # noqa: E402
     run_retraining,
 )
 from app.training.train import _make_pipeline  # noqa: E402
+from scripts.experiment_tracking import log_experiment_result  # noqa: E402
 from simulator.deliver_labels import deliver_labels  # noqa: E402
 from simulator.pending_labels import DEFAULT_PENDING_LABELS_PATH  # noqa: E402
 from simulator.replay import (  # noqa: E402
@@ -1160,8 +1161,12 @@ def run_experiments(
     repetitions: int,
     *,
     results_dir: Path = RESULTS_DIR,
+    track: Callable[[dict[str, Any], Path], str] = log_experiment_result,
 ) -> list[dict[str, Any]]:
-    """Run repetitions, preserving each result even if that repetition fails."""
+    """Run repetitions, preserving each result even if that repetition fails.
+
+    Each saved result is passed to ``track`` (MLflow by default) and its run ID is kept.
+    """
     if experiment not in SCENARIOS:
         raise ValueError(f"experiment must be one of {', '.join(SCENARIOS)}.")
     if seed < 0:
@@ -1212,7 +1217,12 @@ def run_experiments(
         finally:
             if engine is not None:
                 engine.dispose()
-        _save_result(result, results_dir)
+        result_path = _save_result(result, results_dir)
+        try:
+            result["mlflow_run_id"] = track(result, result_path)
+        except Exception as exc:  # the JSON file is already saved; MLflow is a copy
+            result["mlflow_run_id"] = None
+            print(f"  mlflow_logging_failed={type(exc).__name__}: {exc}")
         results.append(result)
         _print_result(result)
     if experiment == "A":
@@ -1248,14 +1258,19 @@ def _print_result(record: dict[str, Any]) -> None:
         f"champion_after={(record.get('champion_after') or {}).get('served_version')}"
     )
     print(f"  candidate_versions={candidate_versions}")
-    print(f"  result={record.get('result_path')}")
+    print(f"  result={record.get('result_path')} mlflow_run_id={record.get('mlflow_run_id')}")
     for error in record.get("errors", []):
         print(f"  error={error['type']}: {error['message']}")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--experiment", choices=sorted(SCENARIOS), required=True)
+    parser.add_argument(
+        "--experiment",
+        choices=[*sorted(SCENARIOS), "all"],
+        required=True,
+        help="One experiment letter, or 'all' to run A-G in order.",
+    )
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--repetitions", type=int, required=True)
     args = parser.parse_args(argv)
@@ -1268,7 +1283,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    results = run_experiments(args.experiment, args.seed, args.repetitions)
+    experiments = sorted(SCENARIOS) if args.experiment == "all" else [args.experiment]
+    results = [
+        result
+        for experiment in experiments
+        for result in run_experiments(experiment, args.seed, args.repetitions)
+    ]
     return 1 if any(result.get("status") != "completed" for result in results) else 0
 
 

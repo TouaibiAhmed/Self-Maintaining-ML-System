@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, PositiveInt, field_validator, model_validator
+from pydantic import Field, NonNegativeInt, PositiveInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -73,8 +73,12 @@ class Settings(BaseSettings):
     gate_segment_max_drop: float = Field(
         default=0.05, ge=0, le=1, description="Maximum allowed Contract-segment F1 loss"
     )
-    cooldown_hours: PositiveInt = Field(
-        default=24, description="Minimum hours between retraining attempts"
+    cooldown_hours: NonNegativeInt = Field(
+        default=24,
+        description=(
+            "Minimum hours between retraining attempts; 0 turns the cooldown off and is only "
+            "meant for the experiment runner, which records the value in every result"
+        ),
     )
     bootstrap_n: PositiveInt = Field(
         default=1000, description="Number of paired bootstrap resamples"

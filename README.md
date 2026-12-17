@@ -19,7 +19,7 @@ flowchart LR
     M -->|metrics and alerts| P[Prometheus / Alertmanager]
     P --> G[Grafana]
     P --> R[Alert receiver]
-    R --> AF[Airflow retraining DAG]
+    R --> AF[Prefect retraining flow]
     DB --> T[Train, evaluate, quality gates]
     T -->|register candidate| ML[MLflow]
     T -->|promote only after all gates| ML
@@ -28,7 +28,7 @@ flowchart LR
 
 The `core` profile runs PostgreSQL, migrations, MLflow, baseline initialization,
 and the API. The `full` profile adds monitoring, Prometheus, Grafana,
-Alertmanager, the alert receiver, and Airflow. Compose healthchecks gate startup;
+Alertmanager, the alert receiver, and Prefect. Compose healthchecks gate startup;
 the API and monitor run as containers, not host processes.
 
 ## Prerequisites and fresh clone
@@ -87,9 +87,9 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
-Set `POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`,
-`AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_FERNET_KEY`, and
-`AIRFLOW_WEBSERVER_SECRET_KEY` before starting the full profile. These are
+Set `POSTGRES_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` before starting the full
+profile. The Prefect server keeps its history in a `prefect` database on the
+same PostgreSQL server and needs no extra secrets. These are
 runtime settings, not image build arguments. `MLFLOW_SERVER_ALLOWED_HOSTS`
 defaults to the exact local Compose and browser hostnames needed by MLflow.
 
@@ -190,7 +190,7 @@ The candidate and champion are evaluated on the same time-aware holdout.
 Promotion requires all gates, including the F1/recall policy, the bootstrap
 interval, Contract-segment safety, artifact smoke test, and reproducibility
 metadata. Rejected candidates do not change the champion. The `full` profile
-also enables the Airflow DAG for scheduled and eligible alert-triggered runs.
+also serves the Prefect retraining flow for scheduled and eligible alert-triggered runs.
 
 ## Experimental evaluation
 
@@ -213,6 +213,19 @@ python scripts\run_experiment.py --experiment F --seed 42 --repetitions 1
 python scripts\run_experiment.py --experiment G --seed 42 --repetitions 1
 ```
 
+`--experiment all` runs A to G in order. Every result is also logged as a run in
+the MLflow experiment `churn-system-experiments` (metrics, thresholds as
+parameters, and the result JSON as an artifact) and is listed on the demo UI's
+**Experiment results** page. The JSON file stays the source of truth: if MLflow
+is unavailable the result is still saved, and
+`python scripts\experiment_tracking.py` copies any saved results that MLflow is
+missing. Inside the full stack, the same command can run in the demo UI
+container:
+
+```powershell
+docker compose exec -e COOLDOWN_HOURS=0 -e EXPERIMENT_API_URL=http://api:8000 demo-ui python scripts/docker_entrypoint.py scripts/run_experiment.py --experiment all --seed 42 --repetitions 3
+```
+
 After running experiments, generate the report and figures with:
 
 ```powershell
@@ -230,9 +243,11 @@ retraining if labeled performance actually declines; D exercises ordinary
 gated retraining; E evaluates a constant-negative candidate against the real
 holdout; F injects training, registry, artifact, and schema failures in
 process without stopping services; and optional G sends invalid requests to
-measure API error responses. Drift alone never starts training. The retraining
-workflow's configured cooldown is not bypassed, so attempts may be recorded as
-skipped after a recent non-failed run.
+measure API error responses. Drift alone never starts training. The runner uses
+the configured cooldown, so with the default 24 hours retraining attempts after
+a recent non-failed run are recorded as skipped. To measure D, E and F back to
+back, set `COOLDOWN_HOURS=0` on the experiment process only (the running stack
+keeps its own value); every result and MLflow run records the cooldown used.
 
 Results include seeds, Git revision, data hashes, configured thresholds,
 champion versions, monitoring/retraining IDs, event and label counts,
@@ -256,10 +271,11 @@ All published ports bind to localhost:
 | Alertmanager | <http://127.0.0.1:9093> |
 | MLflow | <http://127.0.0.1:5000> |
 | Alert receiver health | <http://127.0.0.1:9000/health> |
-| Airflow | <http://127.0.0.1:8080> |
+| Prefect (retraining flow runs) | <http://127.0.0.1:4200> |
+| Demo UI (Streamlit) | <http://127.0.0.1:8501> |
 
-Grafana and Airflow credentials come from `.env`. The receiver stores an alert
-before delivery; if Airflow is unavailable, it retains the event and retries
+Grafana credentials come from `.env`. The receiver stores an alert
+before delivery; if Prefect is unavailable, it retains the event and retries
 with bounded backoff. The Grafana dashboard displays labeled F1 as `Unknown`
 when evidence is unavailable, distinct from a measured low F1.
 
@@ -298,10 +314,8 @@ complete runtime configuration.
 | `MONITOR_INTERVAL_SECONDS` | `300` | Monitor loop interval |
 | `RETRAIN_SEED` / `TRAINING_TIMEOUT_SECONDS` | `42` / `900` | Reproducible, bounded training |
 | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `admin` / `change-me-local-only` | Local Grafana login |
-| `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` | `airflow` / `change-me-local-only` | Local Airflow login |
-| `AIRFLOW_FERNET_KEY` / `AIRFLOW_WEBSERVER_SECRET_KEY` | placeholders | Airflow encryption and web session keys |
-| `AIRFLOW_DELIVERY_MAX_ATTEMPTS` / `AIRFLOW_DELIVERY_BASE_DELAY_SECONDS` | `8` / `5` | Alert delivery retry limit and base delay |
-| `RETRAIN_SCHEDULE_CRON` | `0 2 * * *` | Airflow scheduled fallback |
+| `DELIVERY_MAX_ATTEMPTS` / `DELIVERY_BASE_DELAY_SECONDS` | `8` / `5` | Alert-to-Prefect delivery retry limit and base delay |
+| `RETRAIN_SCHEDULE_CRON` | `0 2 * * *` | Prefect scheduled fallback (UTC) |
 
 Compose's model and database paths are container-specific and are set in
 `docker-compose.yml`; the host-side values above are used by local scripts.
@@ -361,8 +375,8 @@ PostgreSQL 16 service and synthetic CSV for each run.
   the raw CSV exists and that the MLflow allowlist includes the internal
   `mlflow:5000` host. A successful first initialization trains/registers the
   baseline if there is no champion.
-- **Full profile containers restart or become unhealthy:** the Airflow
-  webserver and scheduler have explicit memory limits. Increase Docker
+- **Full profile containers restart or become unhealthy:** the Prefect
+  server and worker have explicit memory limits. Increase Docker
   Desktop's available memory or use the smaller `core` profile.
 - **WSL/Docker networking or bind mounts fail:** confirm Docker Desktop is
   running Linux containers and WSL 2 integration is enabled for your distro.

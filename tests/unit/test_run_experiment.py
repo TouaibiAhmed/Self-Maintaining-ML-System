@@ -55,15 +55,24 @@ def test_setup_failure_still_writes_a_result(
 
     monkeypatch.setattr(run_experiment, "Settings", fail_settings)
 
+    tracked: list[str] = []
+
+    def track(record, path) -> str:
+        tracked.append(record["run_id"])
+        return "mlflow-run-1"
+
     results = run_experiment.run_experiments(
         "A",
         seed=3,
         repetitions=1,
         results_dir=tmp_path,
+        track=track,
     )
 
     result_path = Path(results[0]["result_path"])
     saved = json.loads(result_path.read_text(encoding="utf-8"))
+    assert tracked == [results[0]["run_id"]]
+    assert results[0]["mlflow_run_id"] == "mlflow-run-1"
     assert results[0]["status"] == "failed"
     assert saved["final_decision"] == "EXPERIMENT_SETUP_FAILED"
     assert saved["errors"][0]["type"] == "RuntimeError"
@@ -71,3 +80,23 @@ def test_setup_failure_still_writes_a_result(
 
 def test_non_finite_measurements_are_saved_as_null() -> None:
     assert run_experiment._json_ready({"metric": float("nan")}) == {"metric": None}
+
+
+def test_mlflow_outage_does_not_lose_the_saved_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_settings() -> None:
+        raise RuntimeError("configuration unavailable")
+
+    def mlflow_down(record, path) -> str:
+        raise ConnectionError("MLflow unavailable")
+
+    monkeypatch.setattr(run_experiment, "Settings", fail_settings)
+
+    (result,) = run_experiment.run_experiments(
+        "A", seed=3, repetitions=1, results_dir=tmp_path, track=mlflow_down
+    )
+
+    assert result["mlflow_run_id"] is None
+    assert Path(result["result_path"]).is_file()

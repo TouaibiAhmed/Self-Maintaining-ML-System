@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
+from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, func, select
@@ -12,10 +15,11 @@ from sqlalchemy.orm import sessionmaker
 
 from app.db.models import AlertEvent, Base
 from services.alert_receiver.main import (
-    AirflowDeliveryError,
+    FlowRunDeliveryError,
     _database_url_from_environment,
     create_app,
     deliver_pending_alerts,
+    trigger_prefect_flow,
 )
 
 
@@ -128,20 +132,19 @@ def test_storage_failure_rolls_back_and_returns_service_unavailable(alert_client
         assert session.scalar(select(func.count()).select_from(AlertEvent)) == 0
 
 
-def test_duplicate_alert_starts_only_one_airflow_run(alert_client) -> None:
+def test_duplicate_alert_starts_only_one_flow_run(alert_client) -> None:
     _, factory = alert_client
-    airflow_run_ids: set[str] = set()
     trigger_calls: list[str] = []
 
-    def trigger(event: AlertEvent) -> None:
+    def trigger(event: AlertEvent) -> str:
         trigger_calls.append(str(event.id))
-        airflow_run_ids.add(str(event.id))
+        return "flow-run-1"
 
     with TestClient(
         create_app(
             factory,
-            airflow_trigger=trigger,
-            enable_airflow_delivery=True,
+            flow_trigger=trigger,
+            enable_flow_delivery=True,
             enable_delivery_worker=False,
         )
     ) as client:
@@ -151,25 +154,24 @@ def test_duplicate_alert_starts_only_one_airflow_run(alert_client) -> None:
     assert first.status_code == second.status_code == 200
     assert first.json()["inserted"] == 1
     assert second.json()["inserted"] == 0
-    assert len(airflow_run_ids) == 1
     assert len(trigger_calls) == 1
     with factory() as session:
         event = session.scalar(select(AlertEvent))
         assert event.delivery_status == "delivered"
-        assert event.dag_run_id == str(event.id)
+        assert event.flow_run_id == "flow-run-1"
 
 
-def test_airflow_outage_keeps_event_pending_and_retry_delivers(alert_client) -> None:
+def test_prefect_outage_keeps_event_pending_and_retry_delivers(alert_client) -> None:
     _, factory = alert_client
 
-    def unavailable(_event: AlertEvent) -> None:
-        raise AirflowDeliveryError("Airflow unavailable")
+    def unavailable(_event: AlertEvent) -> str:
+        raise FlowRunDeliveryError("Prefect unavailable")
 
     with TestClient(
         create_app(
             factory,
-            airflow_trigger=unavailable,
-            enable_airflow_delivery=True,
+            flow_trigger=unavailable,
+            enable_flow_delivery=True,
             enable_delivery_worker=False,
         )
     ) as client:
@@ -186,8 +188,9 @@ def test_airflow_outage_keeps_event_pending_and_retry_delivers(alert_client) -> 
 
     delivered_ids: list[str] = []
 
-    def available(event: AlertEvent) -> None:
+    def available(event: AlertEvent) -> str:
         delivered_ids.append(str(event.id))
+        return "flow-run-2"
 
     assert deliver_pending_alerts(factory, trigger=available) == 1
     assert delivered_ids == [str(event_id)]
@@ -195,3 +198,54 @@ def test_airflow_outage_keeps_event_pending_and_retry_delivers(alert_client) -> 
         event = session.get(AlertEvent, event_id)
         assert event.delivery_status == "delivered"
         assert event.delivery_attempts == 2
+
+
+def _event() -> AlertEvent:
+    return AlertEvent(
+        id=uuid4(),
+        alertname="PerformanceDegradation",
+        status="firing",
+        fingerprint="f",
+        starts_at=datetime(2026, 12, 13, tzinfo=timezone.utc),
+        received_at=datetime(2026, 12, 13, tzinfo=timezone.utc),
+        payload={},
+    )
+
+
+def test_prefect_trigger_starts_the_deployment_with_the_alert_as_idempotency_key(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("PREFECT_API_URL", "http://prefect/api")
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "deployment-1"})
+        return httpx.Response(201, json={"id": "flow-run-9"})
+
+    event = _event()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        flow_run_id = trigger_prefect_flow(event, client=client)
+
+    lookup, create = requests
+    body = json.loads(create.content)
+    assert flow_run_id == "flow-run-9"
+    assert lookup.url.path == "/api/deployments/name/retraining-flow/retraining"
+    assert create.url.path == "/api/deployments/deployment-1/create_flow_run"
+    assert body["idempotency_key"] == str(event.id)
+    assert body["parameters"] == {
+        "trigger_source": "alert",
+        "alert_id": str(event.id),
+        "alertname": "PerformanceDegradation",
+        "alert_status": "firing",
+    }
+
+
+def test_prefect_errors_become_retryable_delivery_errors() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "Deployment not found"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(FlowRunDeliveryError, match="HTTPStatusError"):
+            trigger_prefect_flow(_event(), client=client)

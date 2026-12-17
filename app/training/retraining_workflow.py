@@ -1,10 +1,15 @@
-"""Idempotent, persisted stages used by the Airflow retraining DAG."""
+"""Idempotent, persisted stages of the guarded retraining workflow.
+
+The orchestrator (``workflows/retraining_flow.py``) runs these stages in order. Every stage saves
+its output on the retraining_runs row, so a retried stage returns its earlier result instead of
+repeating side effects such as training, registration, or promotion.
+"""
 
 from __future__ import annotations
 
 import logging
 import os
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -51,7 +56,7 @@ from app.training.state import RetrainingState, transition_retraining_run
 from app.training.train import train_candidate
 
 logger = logging.getLogger(__name__)
-_AIRFLOW_RUN_NAMESPACE = UUID("a0798e51-bb4d-45a9-a06d-6d63c102dd6f")
+_RUN_NAMESPACE = UUID("a0798e51-bb4d-45a9-a06d-6d63c102dd6f")
 _FAILED_STATES = (RetrainingState.FAILED_TRAINING.value, "failed", "cooldown_blocked")
 
 
@@ -59,9 +64,22 @@ class NonRetryableOutcome(RuntimeError):
     """A valid terminal decision that must never consume task retries."""
 
 
+@dataclass
+class StageContext:
+    """What a stage needs from the orchestrator: the trigger and earlier stage outputs."""
+
+    flow_run_id: str
+    trigger_source: str = "manual"
+    alert_id: str | None = None
+    alertname: str | None = None
+    alert_status: str | None = None
+    run_context: dict[str, Any] | None = None
+    results: dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
-class AirflowWorkflowConfig:
-    """Runtime paths and gate settings shared by one DAG task."""
+class WorkflowConfig:
+    """Runtime paths and gate settings shared by every stage of one run."""
 
     settings: Settings
     artifacts_dir: Path
@@ -79,7 +97,7 @@ def build_runtime(
     snapshot_root: Path | None = None,
     base_train_path: Path | None = None,
     engine: Engine | None = None,
-) -> tuple[AirflowWorkflowConfig, Engine, bool]:
+) -> tuple[WorkflowConfig, Engine, bool]:
     """Build runtime configuration without reading a host-only .env file."""
     root = Path(artifacts_dir or os.getenv("ARTIFACTS_DIR", "artifacts"))
     fallback_model_dir = Path(os.getenv("MODEL_DIR", "artifacts"))
@@ -106,7 +124,7 @@ def build_runtime(
         max_body_bytes=int(os.getenv("MAX_BODY_BYTES", "1048576")),
         database_url=database_url,
     )
-    workflow_config = AirflowWorkflowConfig(
+    workflow_config = WorkflowConfig(
         settings=runtime_settings,
         artifacts_dir=root,
         snapshot_root=Path(snapshot_root or os.getenv("SNAPSHOT_ROOT", "data/processed/snapshots")),
@@ -133,14 +151,14 @@ def build_runtime(
     return workflow_config, db_engine, True
 
 
-def airflow_uuid(dag_run_id: str, alert_id: str | None = None) -> UUID:
-    """Map an alert UUID directly; otherwise derive a stable ID from Airflow's run ID."""
+def workflow_run_uuid(flow_run_id: str, alert_id: str | None = None) -> UUID:
+    """Map an alert UUID directly; otherwise derive a stable ID from the flow run ID."""
     if alert_id:
         try:
             return UUID(alert_id)
         except ValueError:
-            return uuid5(_AIRFLOW_RUN_NAMESPACE, f"alert:{alert_id}")
-    return uuid5(_AIRFLOW_RUN_NAMESPACE, f"dag-run:{dag_run_id}")
+            return uuid5(_RUN_NAMESPACE, f"alert:{alert_id}")
+    return uuid5(_RUN_NAMESPACE, f"flow-run:{flow_run_id}")
 
 
 def evaluate_trigger_policy(
@@ -215,15 +233,12 @@ def is_transient_error(error: BaseException) -> bool:
     return False
 
 
-def _xcom(context: Mapping[str, Any], task_id: str, key: str = "return_value") -> Any:
-    task_instance = context.get("ti") or context.get("task_instance")
-    if task_instance is None:
-        return None
-    return task_instance.xcom_pull(task_ids=task_id, key=key)
+def _result(context: StageContext, stage: str) -> Any:
+    return context.results.get(stage)
 
 
-def _context_data(context: Mapping[str, Any]) -> dict[str, Any]:
-    value = _xcom(context, "check_trigger_and_cooldown", "run_context")
+def _context_data(context: StageContext) -> dict[str, Any]:
+    value = context.run_context
     if not isinstance(value, dict):
         raise RuntimeError("The trigger and cooldown task did not persist its run context.")
     return value
@@ -244,7 +259,7 @@ def _saved_step(engine: Engine, run_id: UUID, step: str) -> Any:
         details = _details(engine, run_id)
     except LookupError:
         return None
-    return details.get("airflow", {}).get(step)
+    return details.get("workflow", {}).get(step)
 
 
 def _validate_frame(
@@ -295,15 +310,15 @@ def _persist_step(
             .one()
         )
         current_details = dict(row["details"] or {})
-        airflow_details = dict(current_details.get("airflow", {}))
-        airflow_details[step] = dict(value)
-        current_details["airflow"] = airflow_details
+        workflow_details = dict(current_details.get("workflow", {}))
+        workflow_details[step] = dict(value)
+        current_details["workflow"] = workflow_details
         if state is not None and row["state"] != state.value:
             transition_retraining_run(
                 connection,
                 run_id,
                 state,
-                details={"airflow": airflow_details},
+                details={"workflow": workflow_details},
             )
         values: dict[str, Any] = {"details": current_details}
         if candidate_version is not None:
@@ -364,12 +379,12 @@ def _labeled_counts(engine: Engine, previous_run_time: datetime | None) -> tuple
 
 
 def check_trigger_and_cooldown(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
-) -> bool:
-    """Persist trigger evidence and return whether downstream tasks should execute."""
+    config: WorkflowConfig | None = None,
+) -> dict[str, Any]:
+    """Persist trigger evidence; the returned run context says whether to continue."""
     runtime, db_engine, owns_engine = (
         build_runtime(engine=engine)
         if config is None
@@ -382,18 +397,9 @@ def check_trigger_and_cooldown(
     if db_engine is None:
         raise ValueError("An engine is required with an injected workflow configuration.")
     try:
-        dag_run = context.get("dag_run")
-        dag_run_id = str(getattr(dag_run, "run_id", context.get("run_id", "")))
-        conf = dict(getattr(dag_run, "conf", None) or context.get("conf") or {})
-        alert_id = conf.get("alert_id")
-        run_type = str(getattr(getattr(dag_run, "run_type", None), "value", ""))
-        if alert_id:
-            trigger_source = "alert"
-        elif run_type == "scheduled" or dag_run_id.startswith("scheduled__"):
-            trigger_source = "scheduled"
-        else:
-            trigger_source = str(conf.get("trigger_source", "manual"))
-        run_id = airflow_uuid(dag_run_id, str(alert_id) if alert_id else None)
+        alert_id = context.alert_id
+        trigger_source = "alert" if alert_id else context.trigger_source
+        run_id = workflow_run_uuid(context.flow_run_id, alert_id)
         existing = _saved_step(db_engine, run_id, "check")
         if existing is not None:
             output = dict(existing)
@@ -406,8 +412,8 @@ def check_trigger_and_cooldown(
             cooldown_active = previous_run_time is not None and now - previous_run_time < timedelta(
                 hours=runtime.settings.cooldown_hours
             )
-            alertname = conf.get("alertname")
-            alert_status = conf.get("alert_status")
+            alertname = context.alertname
+            alert_status = context.alert_status
             if alert_id:
                 with db_engine.connect() as connection:
                     alert_row = connection.execute(
@@ -459,7 +465,7 @@ def check_trigger_and_cooldown(
                             "state_history": [
                                 {"state": RetrainingState.IDLE.value, "at": now.isoformat()}
                             ],
-                            "airflow": {"check": output},
+                            "workflow": {"check": output},
                             "trigger_evidence": {
                                 "alertname": alertname,
                                 "total_labeled": total_labeled,
@@ -481,7 +487,7 @@ def check_trigger_and_cooldown(
                 _transition(db_engine, run_id, RetrainingState.DATA_CHECK)
             else:
                 logger.warning(
-                    "airflow_retraining_not_started",
+                    "retraining_flow_not_started",
                     extra={
                         "run_id": str(run_id),
                         "trigger_source": trigger_source,
@@ -490,20 +496,17 @@ def check_trigger_and_cooldown(
                         "new_labeled": new_labeled,
                     },
                 )
-        task_instance = context.get("ti") or context.get("task_instance")
-        if task_instance is not None:
-            task_instance.xcom_push(key="run_context", value=output)
-        return bool(output["allowed"])
+        return output
     finally:
         if owns_engine:
             db_engine.dispose()
 
 
 def fetch_eligible_labeled_data_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Persist labeled input to a shared Parquet file and return only its path."""
     run_context = _context_data(context)
@@ -524,7 +527,7 @@ def fetch_eligible_labeled_data_task(
         if cached is not None and Path(cached["data_path"]).is_file():
             return dict(cached)
         frame = fetch_eligible_labeled_data(engine=db_engine, settings=runtime.settings)
-        directory = runtime.snapshot_root / "airflow_runs" / str(run_id)
+        directory = runtime.snapshot_root / "workflow_runs" / str(run_id)
         directory.mkdir(parents=True, exist_ok=True)
         data_path = directory / "labeled.parquet"
         temporary_path = directory / ".labeled.parquet.tmp"
@@ -539,10 +542,10 @@ def fetch_eligible_labeled_data_task(
 
 
 def validate_data_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Validate labels, persist the report, and fail without retry on rejection."""
     run_context = _context_data(context)
@@ -564,9 +567,9 @@ def validate_data_task(
             if not cached["is_valid"]:
                 raise NonRetryableOutcome("Labeled training data was rejected.")
             return dict(cached)
-        fetch_result = _xcom(context, "fetch_eligible_labeled_data")
+        fetch_result = _result(context, "fetch_eligible_labeled_data")
         if not isinstance(fetch_result, dict):
-            raise RuntimeError("Labeled data path is missing from XCom.")
+            raise RuntimeError("Labeled data path is missing from earlier stage results.")
         frame = pd.read_parquet(fetch_result["data_path"])
         previous_time = (
             datetime.fromisoformat(run_context["previous_run_time"])
@@ -623,10 +626,10 @@ def validate_data_task(
 
 
 def create_dataset_snapshot_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Create or reuse an immutable content-addressed labeled-data snapshot."""
     run_context = _context_data(context)
@@ -646,10 +649,10 @@ def create_dataset_snapshot_task(
         cached = _saved_step(db_engine, run_id, "snapshot")
         if cached is not None:
             return dict(cached)
-        validation = _xcom(context, "validate_data")
+        validation = _result(context, "validate_data")
         if not isinstance(validation, dict) or not validation.get("is_valid"):
             raise NonRetryableOutcome("Snapshot creation requires valid labeled data.")
-        fetch_result = _xcom(context, "fetch_eligible_labeled_data")
+        fetch_result = _result(context, "fetch_eligible_labeled_data")
         frame = pd.read_parquet(fetch_result["data_path"])
         snapshot: DatasetSnapshot = create_snapshot(frame, runtime.snapshot_root)
         output = {
@@ -673,10 +676,10 @@ def create_dataset_snapshot_task(
 
 
 def train_candidate_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Train once per run using a deterministic candidate version."""
     run_context = _context_data(context)
@@ -696,16 +699,16 @@ def train_candidate_task(
         cached = _saved_step(db_engine, run_id, "training")
         if cached is not None and Path(cached["artifact_path"]).is_dir():
             return dict(cached)
-        snapshot = _xcom(context, "create_dataset_snapshot")
+        snapshot = _result(context, "create_dataset_snapshot")
         if not isinstance(snapshot, dict):
-            raise RuntimeError("Dataset snapshot output is missing from XCom.")
+            raise RuntimeError("Dataset snapshot output is missing from earlier stage results.")
         frame = pd.read_parquet(snapshot["data_path"])
         train_part, _ = split_time_aware(frame)
         if not runtime.base_train_path.is_file():
             raise FileNotFoundError(f"Base training data is missing: {runtime.base_train_path}")
         base_train = pd.read_parquet(runtime.base_train_path)
         _transition(db_engine, run_id, RetrainingState.TRAINING)
-        version = f"airflow-{run_id}"
+        version = f"flow-{run_id}"
         candidate = train_candidate(
             train_part,
             base_train,
@@ -735,10 +738,10 @@ def train_candidate_task(
 
 
 def evaluate_candidate_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Evaluate the champion and candidate on the same newest 30% holdout."""
     run_context = _context_data(context)
@@ -758,8 +761,8 @@ def evaluate_candidate_task(
         cached = _saved_step(db_engine, run_id, "evaluation")
         if cached is not None:
             return dict(cached)
-        snapshot = _xcom(context, "create_dataset_snapshot")
-        candidate_info = _xcom(context, "train_candidate")
+        snapshot = _result(context, "create_dataset_snapshot")
+        candidate_info = _result(context, "train_candidate")
         frame = pd.read_parquet(snapshot["data_path"])
         _, holdout = split_time_aware(frame)
         champion_version = run_context["champion_version"]
@@ -783,10 +786,10 @@ def evaluate_candidate_task(
 
 
 def apply_quality_gates_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Apply every quality gate and persist an explicit approval decision."""
     run_context = _context_data(context)
@@ -806,7 +809,7 @@ def apply_quality_gates_task(
         cached = _saved_step(db_engine, run_id, "gates")
         if cached is not None:
             return dict(cached)
-        fetch_result = _xcom(context, "fetch_eligible_labeled_data")
+        fetch_result = _result(context, "fetch_eligible_labeled_data")
         validation_frame = pd.read_parquet(fetch_result["data_path"])
         previous_time = (
             datetime.fromisoformat(run_context["previous_run_time"])
@@ -818,9 +821,9 @@ def apply_quality_gates_task(
             runtime.settings,
             previous_time,
         )
-        snapshot = _xcom(context, "create_dataset_snapshot")
-        candidate_info = _xcom(context, "train_candidate")
-        evaluation = _xcom(context, "evaluate_candidate_vs_champion")
+        snapshot = _result(context, "create_dataset_snapshot")
+        candidate_info = _result(context, "train_candidate")
+        evaluation = _result(context, "evaluate_candidate_vs_champion")
         gates = apply_gates(
             report,
             evaluation,
@@ -841,10 +844,10 @@ def apply_quality_gates_task(
 
 
 def register_candidate_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Register a candidate once, recording rejected candidates without promotion."""
     run_context = _context_data(context)
@@ -864,11 +867,11 @@ def register_candidate_task(
         cached = _saved_step(db_engine, run_id, "registration")
         if cached is not None:
             return dict(cached)
-        candidate_info = _xcom(context, "train_candidate")
-        snapshot = _xcom(context, "create_dataset_snapshot")
-        validation = _xcom(context, "validate_data")
-        evaluation = _xcom(context, "evaluate_candidate_vs_champion")
-        gates = _xcom(context, "apply_quality_gates")
+        candidate_info = _result(context, "train_candidate")
+        snapshot = _result(context, "create_dataset_snapshot")
+        validation = _result(context, "validate_data")
+        evaluation = _result(context, "evaluate_candidate_vs_champion")
+        gates = _result(context, "apply_quality_gates")
         candidate_path = Path(candidate_info["artifact_path"])
         model = ModelStore(candidate_path)
         approved = bool(gates["approved"])
@@ -901,7 +904,7 @@ def register_candidate_task(
             run_id=str(run_id),
             trigger_source=run_context["trigger_source"],
             decision=decision,
-            run_name=f"airflow-retraining-{run_id}",
+            run_name=f"retraining-flow-{run_id}",
             candidate_version=candidate_info["candidate_version"],
             settings=runtime.mlflow_settings,
         )
@@ -960,10 +963,10 @@ def _registration_from_payload(payload: Mapping[str, Any]) -> ModelRegistration:
 
 
 def promote_if_approved_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Promote an approved candidate once; rejected candidates leave the pointer alone."""
     run_context = _context_data(context)
@@ -983,13 +986,13 @@ def promote_if_approved_task(
         cached = _saved_step(db_engine, run_id, "promotion")
         if cached is not None:
             return dict(cached)
-        registration_payload = _xcom(context, "register_candidate")
+        registration_payload = _result(context, "register_candidate")
         if not registration_payload["approved"]:
             output = {"promoted": False, "active_champion": run_context["champion_version"]}
             _persist_step(db_engine, run_id, "promotion", output)
             return output
-        candidate = _xcom(context, "train_candidate")
-        gate_payload = _xcom(context, "apply_quality_gates")
+        candidate = _result(context, "train_candidate")
+        gate_payload = _result(context, "apply_quality_gates")
         registration = _registration_from_payload(registration_payload)
         _transition(db_engine, run_id, RetrainingState.PROMOTION)
         result = promote(
@@ -1016,10 +1019,10 @@ def promote_if_approved_task(
 
 
 def smoke_test_serving_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Smoke-test a promoted artifact and roll back if it cannot serve safely."""
     run_context = _context_data(context)
@@ -1039,13 +1042,13 @@ def smoke_test_serving_task(
         cached = _saved_step(db_engine, run_id, "smoke_test")
         if cached is not None:
             return dict(cached)
-        promotion_result = _xcom(context, "promote_if_approved")
+        promotion_result = _result(context, "promote_if_approved")
         if not promotion_result["promoted"]:
             output = {"passed": None, "reason": "candidate_not_promoted"}
             _persist_step(db_engine, run_id, "smoke_test", output)
             return output
-        candidate = _xcom(context, "train_candidate")
-        registration = _registration_from_payload(_xcom(context, "register_candidate"))
+        candidate = _result(context, "train_candidate")
+        registration = _registration_from_payload(_result(context, "register_candidate"))
         passed, reason = smoke_test_candidate(Path(candidate["artifact_path"]))
         if not passed:
             rollback_promotion(
@@ -1073,10 +1076,10 @@ def smoke_test_serving_task(
 
 
 def record_result_and_notify_task(
-    context: Mapping[str, Any],
+    context: StageContext,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Persist the terminal outcome and emit a concise structured notification."""
     run_context = _context_data(context)
@@ -1103,8 +1106,8 @@ def record_result_and_notify_task(
                 )
             ).one()
         state = RetrainingState(row.state)
-        promotion_result = _xcom(context, "promote_if_approved") or {}
-        smoke_result = _xcom(context, "smoke_test_serving") or {}
+        promotion_result = _result(context, "promote_if_approved") or {}
+        smoke_result = _result(context, "smoke_test_serving") or {}
         if state == RetrainingState.SERVING_SMOKE_TEST:
             if not smoke_result.get("passed"):
                 raise RuntimeError("A promoted model did not pass its serving smoke test.")
@@ -1128,7 +1131,7 @@ def record_result_and_notify_task(
             output,
             ended_at=datetime.now(timezone.utc),
         )
-        logger.info("airflow_retraining_completed", extra=output)
+        logger.info("retraining_flow_completed", extra=output)
         return output
     finally:
         if owns_engine:
@@ -1136,12 +1139,13 @@ def record_result_and_notify_task(
 
 
 def record_failure(
-    context: Mapping[str, Any],
+    context: StageContext,
+    error: BaseException | None,
     *,
     engine: Engine | None = None,
-    config: AirflowWorkflowConfig | None = None,
+    config: WorkflowConfig | None = None,
 ) -> None:
-    """Failure callback records the error and rolls back only completed promotions."""
+    """Record a failed stage and roll back only a promotion that already happened."""
     runtime, db_engine, owns_engine = (
         build_runtime(engine=engine)
         if config is None
@@ -1157,14 +1161,8 @@ def record_failure(
         try:
             run_context = _context_data(context)
         except RuntimeError:
-            dag_run = context.get("dag_run")
-            dag_run_id = str(getattr(dag_run, "run_id", context.get("run_id", "")))
-            conf = dict(getattr(dag_run, "conf", None) or context.get("conf") or {})
-            alert_id = conf.get("alert_id")
-            run_id = airflow_uuid(
-                dag_run_id,
-                str(alert_id) if alert_id is not None else None,
-            )
+            alert_id = context.alert_id
+            run_id = workflow_run_uuid(context.flow_run_id, alert_id)
             with db_engine.begin() as connection:
                 exists = connection.execute(
                     select(RetrainingRun.run_id).where(RetrainingRun.run_id == run_id)
@@ -1186,16 +1184,15 @@ def record_failure(
                                         "at": now.isoformat(),
                                     }
                                 ],
-                                "airflow": {},
+                                "workflow": {},
                             },
                         )
                     )
             run_context = {"run_id": str(run_id)}
         run_id = UUID(run_context["run_id"])
-        exception = context.get("exception")
-        reason = (
-            f"{type(exception).__name__}: {exception}" if exception is not None else "Task failed."
-        )[:1000]
+        reason = (f"{type(error).__name__}: {error}" if error is not None else "Task failed.")[
+            :1000
+        ]
         with db_engine.connect() as connection:
             run = connection.execute(
                 select(RetrainingRun.state, RetrainingRun.candidate_version).where(
@@ -1208,7 +1205,7 @@ def record_failure(
                 )
             ).first()
         if run is None:
-            logger.error("airflow_failure_without_retraining_row", extra={"run_id": str(run_id)})
+            logger.error("retraining_flow_failure_without_run_row", extra={"run_id": str(run_id)})
             return
         state = RetrainingState(run.state)
         if promotion_event is not None and promotion_event.decision == "promoted":
@@ -1221,7 +1218,7 @@ def record_failure(
                     last_known_good_dir=runtime.settings.last_known_good_dir,
                     registration=_registration_from_payload(registration_payload),
                     engine=db_engine,
-                    reason=f"Airflow task failed: {reason}",
+                    reason=f"Retraining flow failed: {reason}",
                 )
                 _transition(
                     db_engine,
@@ -1251,7 +1248,7 @@ def record_failure(
                 .values(ended_at=datetime.now(timezone.utc), failure_reason=reason)
             )
         logger.error(
-            "airflow_retraining_task_failed",
+            "retraining_flow_task_failed",
             extra={"run_id": str(run_id), "failure_reason": reason},
         )
     finally:

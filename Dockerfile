@@ -33,6 +33,17 @@ ENTRYPOINT ["python", "scripts/docker_entrypoint.py"]
 CMD ["scripts/train_initial_model.py"]
 
 
+FROM training AS orchestration
+
+USER root
+COPY services/prefect/requirements.txt ./requirements-orchestration.txt
+RUN python -m pip install --no-cache-dir -r requirements-training.txt -r requirements-orchestration.txt
+COPY --chown=50000:50000 workflows ./workflows
+USER 50000:50000
+
+CMD ["workflows/retraining_flow.py"]
+
+
 FROM base AS inference
 
 COPY requirements-inference.txt ./requirements-inference.txt

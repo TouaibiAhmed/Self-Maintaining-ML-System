@@ -1,0 +1,2 @@
+# Newest Prefect 3 release compatible with the project's FastAPI 0.115 pin.
+prefect==3.6.29
